@@ -1,0 +1,1284 @@
+import AppKit
+import SwiftUI
+import AVFoundation
+import AudioToolbox
+import CoreAudio
+import CoreMediaIO
+import ServiceManagement
+
+// MARK: - Now Playing
+
+struct Track: Equatable {
+    var app: String      // player name, e.g. "Spotify" or "Google Chrome"
+    var title: String
+    var artist: String
+    var playing: Bool
+    var system = false   // read from macOS Now Playing (covers browsers)
+
+    var artKey: String { title + "|" + artist }
+}
+
+struct Progress: Equatable {
+    var duration: Double
+    var start: Double    // position when it was read
+    var read: Date
+    var rate: Double     // 0 when paused
+
+    func position(at date: Date) -> Double {
+        min(duration, max(0, start + date.timeIntervalSince(read) * rate))
+    }
+}
+
+/// macOS only shares Now Playing with Apple-signed programs, so this goes through osascript.
+enum NowPlaying {
+    private static let load = """
+    ObjC.import('Foundation');
+    $.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/MediaRemote.framework/').load;
+    """
+
+    private static let readScript = load + """
+
+    function run() {
+      try {
+        const R = $.NSClassFromString('MRNowPlayingRequest');
+        const item = R.localNowPlayingItem;
+        if (item.isNil()) return '{}';
+        const info = item.nowPlayingInfo;
+        const get = k => ObjC.unwrap(info.valueForKey('kMRMediaRemoteNowPlayingInfo' + k));
+        let app = '';
+        try { app = ObjC.unwrap(R.localNowPlayingPlayerPath.client.displayName) || ''; } catch (e) {}
+        const rate = get('PlaybackRate') || 0;
+        const stamp = info.valueForKey('kMRMediaRemoteNowPlayingInfoTimestamp');
+        let position = get('ElapsedTime') || 0;
+        // The elapsed time is a snapshot, so add what has played since it was taken.
+        if (rate > 0 && !stamp.isNil()) position += (Date.now() / 1000 - stamp.timeIntervalSince1970) * rate;
+        return JSON.stringify({
+          duration: get('Duration') || 0, position: position, rate: rate,
+          app: app, title: get('Title') || '', artist: get('Artist') || '',
+          playing: rate > 0
+        });
+      } catch (e) { return '{}'; }
+    }
+    """
+
+    static func read() -> (track: Track, progress: Progress?)? {
+        guard let data = osascript(readScript),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let title = json["title"] as? String, !title.isEmpty
+        else { return nil }
+        let app = json["app"] as? String ?? ""
+        let artist = json["artist"] as? String ?? ""
+        let track = Track(app: app, title: title, artist: artist.isEmpty ? app : artist,
+                          playing: json["playing"] as? Bool ?? false, system: true)
+        // Live streams have no usable length, so they get no bar.
+        var progress: Progress?
+        if let duration = json["duration"] as? Double, duration > 1, duration < 360_000 {
+            progress = Progress(duration: duration, start: json["position"] as? Double ?? 0,
+                                read: Date(), rate: json["rate"] as? Double ?? 0)
+        }
+        return (track, progress)
+    }
+
+    static func artwork(title: String) -> Data? {
+        text(osascript(load + """
+
+        function run(argv) {
+          try {
+            const item = $.NSClassFromString('MRNowPlayingRequest').localNowPlayingItem;
+            if (item.isNil()) return '';
+            const get = k => item.nowPlayingInfo.valueForKey('kMRMediaRemoteNowPlayingInfo' + k);
+            if (ObjC.unwrap(get('Title')) !== argv[0]) return '';
+            const art = get('ArtworkData');
+            return art.isNil() ? '' : ObjC.unwrap(art.base64EncodedStringWithOptions(0));
+          } catch (e) { return ''; }
+        }
+        """, [title])).flatMap { Data(base64Encoded: $0) }
+    }
+
+    /// Asks Spotify, Music or the browser directly. macOS asks the user to allow this once per app.
+    static func artworkFromPlayer(_ track: Track) async -> Data? {
+        switch track.app {
+        case "Spotify":
+            return await download(text(osascript("""
+            function run() { return Application('Spotify').currentTrack.artworkUrl(); }
+            """, timeout: 60)))
+        case "Music":
+            // Prints «data XXXXffd8...», so keep only the hex after the four-letter type.
+            let source = "tell application \"Music\" to get raw data of artwork 1 of current track"
+            guard let out = text(osascript(source, timeout: 60, language: "AppleScript")),
+                  let start = out.range(of: "data ") else { return nil }
+            return hex(out[start.upperBound...].dropFirst(4).prefix { $0.isHexDigit })
+        case "Safari", "Google Chrome", "Brave Browser", "Microsoft Edge", "Arc":
+            guard let id = text(osascript("""
+            function run(argv) {
+              for (const w of Application(argv[0]).windows()) {
+                let tabs = [];
+                try { tabs = w.tabs(); } catch (e) { continue; }
+                for (const t of tabs) {
+                  const m = /youtube\\.com\\/(?:watch\\?(?:.*&)?v=|shorts\\/)([\\w-]{11})/.exec(t.url() || '');
+                  const name = argv[0] === 'Safari' ? t.name() : t.title();
+                  if (m && name.includes(argv[1])) return m[1];
+                }
+              }
+              return '';
+            }
+            """, [track.app, track.title], timeout: 60)) else { return nil }
+            return await download("https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+        default:
+            return nil
+        }
+    }
+
+    private static func text(_ data: Data?) -> String? {
+        guard let data, let s = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
+    }
+
+    private static func hex(_ digits: Substring) -> Data? {
+        let d = Array(digits.utf8)
+        guard d.count >= 2 else { return nil }
+        func value(_ c: UInt8) -> UInt8 { c < 58 ? c - 48 : (c | 32) - 87 }
+        return Data(stride(from: 0, to: d.count - 1, by: 2).map { value(d[$0]) << 4 | value(d[$0 + 1]) })
+    }
+
+    private static func download(_ address: String?) async -> Data? {
+        guard let address, let url = URL(string: address), url.scheme == "https",
+              let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
+    static func send(_ command: Int) {
+        _ = osascript(load + """
+
+        ObjC.bindFunction('MRMediaRemoteSendCommand', ['bool', ['int', 'id']]);
+        function run() { $.MRMediaRemoteSendCommand(\(command), $()); delay(0.2); }
+        """)
+    }
+
+    static func seek(to seconds: Double) {
+        _ = osascript(load + """
+
+        ObjC.bindFunction('MRMediaRemoteSetElapsedTime', ['void', ['double']]);
+        function run(argv) { $.MRMediaRemoteSetElapsedTime(parseFloat(argv[0])); delay(0.2); }
+        """, [String(seconds)])
+    }
+
+    /// Blocks until the script ends, so call it off the main thread.
+    private static func osascript(_ script: String, _ arguments: [String] = [],
+                                  timeout: Double = 3, language: String = "JavaScript") -> Data? {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-l", language, "-e", script] + arguments
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+            if p.isRunning { p.terminate() }
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return data
+    }
+}
+
+// MARK: - System readings
+
+struct HUD: Equatable {
+    enum Kind { case volume, brightness }
+    var kind: Kind
+    var level: Double   // 0...1
+
+    var icon: String {
+        switch kind {
+        case .brightness: return "sun.max.fill"
+        case .volume:
+            if level <= 0 { return "speaker.slash.fill" }
+            return level < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"
+        }
+    }
+}
+
+enum Sound {
+    static let system = AudioObjectID(kAudioObjectSystemObject)
+    // Per-process audio properties, written as their four-letter codes.
+    private static let processList: AudioObjectPropertySelector = 0x70727323   // 'prs#'
+    private static let processInput: AudioObjectPropertySelector = 0x70697269  // 'piri'
+    private static let processBundle: AudioObjectPropertySelector = 0x70626964 // 'pbid'
+
+    static func address(_ selector: AudioObjectPropertySelector,
+                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal)
+        -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func read<T>(_ id: AudioObjectID, _ where_: AudioObjectPropertyAddress, _ initial: T) -> T? {
+        var addr = where_
+        var value = initial
+        var size = UInt32(MemoryLayout<T>.size)
+        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        let status = withUnsafeMutablePointer(to: &value) {
+            AudioObjectGetPropertyData(id, &addr, 0, nil, &size, $0)
+        }
+        return status == noErr ? value : nil
+    }
+
+    static var output: AudioObjectID? {
+        read(system, address(kAudioHardwarePropertyDefaultOutputDevice), AudioObjectID(0))
+    }
+
+    /// nil when the output has no software volume, such as many HDMI displays.
+    static func volume(of device: AudioObjectID) -> Double? {
+        let out = kAudioObjectPropertyScopeOutput
+        guard let level = read(device, address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, out),
+                               Float32(0)) else { return nil }
+        let muted = read(device, address(kAudioDevicePropertyMute, out), UInt32(0)) ?? 0
+        return muted != 0 ? 0 : Double(level)
+    }
+
+    static func watch(_ id: AudioObjectID, _ where_: AudioObjectPropertyAddress,
+                      _ changed: @escaping @Sendable () -> Void) {
+        var addr = where_
+        guard AudioObjectHasProperty(id, &addr) else { return }
+        AudioObjectAddPropertyListenerBlock(id, &addr, DispatchQueue.main) { _, _ in changed() }
+    }
+
+    /// True when any app is recording. Siri's always-on listener doesn't count.
+    static func microphoneInUse() -> Bool {
+        var addr = address(processList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr else { return false }
+        return ids.contains { id in
+            guard id != 0, read(id, address(processInput), UInt32(0)) == 1 else { return false }
+            let none: Unmanaged<CFString>? = nil
+            let bundle = (read(id, address(processBundle), none) ?? nil)?.takeRetainedValue() as String? ?? ""
+            return !bundle.lowercased().contains("corespeech")
+        }
+    }
+}
+
+enum Cameras {
+    /// True when any app is using any camera, this one included.
+    static func inUse() -> Bool {
+        var addr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+        let system = CMIOObjectID(kCMIOObjectSystemObject)
+        var size: UInt32 = 0
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == 0, size > 0 else { return false }
+        var ids = [CMIOObjectID](repeating: 0, count: Int(size) / MemoryLayout<CMIOObjectID>.size)
+        guard CMIOObjectGetPropertyData(system, &addr, 0, nil, size, &used, &ids) == 0 else { return false }
+
+        addr.mSelector = CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere)
+        addr.mScope = CMIOObjectPropertyScope(kCMIOObjectPropertyScopeWildcard)
+        addr.mElement = CMIOObjectPropertyElement(kCMIOObjectPropertyElementWildcard)
+        for id in ids where id != 0 {
+            var running: UInt32 = 0
+            let status = CMIOObjectGetPropertyData(id, &addr, 0, nil,
+                                                   UInt32(MemoryLayout<UInt32>.size), &used, &running)
+            if status == 0, running != 0 { return true }
+        }
+        return false
+    }
+}
+
+enum Screen {
+    private typealias GetBrightness = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+
+    // Apple has no public call for this. If it ever goes away, the brightness bar just stops showing.
+    private static let get: GetBrightness? = {
+        let path = "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
+        guard let lib = dlopen(path, RTLD_LAZY),
+              let symbol = dlsym(lib, "DisplayServicesGetBrightness") else { return nil }
+        return unsafeBitCast(symbol, to: GetBrightness.self)
+    }()
+
+    static func brightness() -> Double? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 8)
+        var count: UInt32 = 0
+        guard let get, CGGetOnlineDisplayList(8, &ids, &count) == .success,
+              let builtIn = ids.prefix(Int(count)).first(where: { CGDisplayIsBuiltin($0) != 0 }),
+              CGDisplayIsAsleep(builtIn) == 0 else { return nil }
+        var level: Float = 0
+        return get(builtIn, &level) == 0 ? Double(level) : nil
+    }
+}
+
+// MARK: - Camera mirror
+
+final class MirrorCamera: @unchecked Sendable {
+    static let shared = MirrorCamera()
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "mirror.camera")   // all session work happens here
+
+    func start(_ completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            if session.inputs.isEmpty,
+               let device = AVCaptureDevice.default(for: .video),
+               let input = try? AVCaptureDeviceInput(device: device),
+               session.canAddInput(input) {
+                session.addInput(input)
+            }
+            if !session.inputs.isEmpty { session.startRunning() }
+            completion(session.isRunning)
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in session.stopRunning() }
+    }
+}
+
+// MARK: - State
+
+enum Phase {
+    case focus, shortBreak, longBreak
+
+    // Change the lengths here.
+    var minutes: Int {
+        switch self {
+        case .focus: return 25
+        case .shortBreak: return 5
+        case .longBreak: return 15
+        }
+    }
+    var name: String {
+        switch self {
+        case .focus: return "Focus"
+        case .shortBreak: return "Break"
+        case .longBreak: return "Long break"
+        }
+    }
+    var icon: String { self == .focus ? "timer" : "cup.and.saucer.fill" }
+    var color: Color { self == .focus ? .orange : .mint }
+    var seconds: TimeInterval { Double(minutes) * 60 }
+}
+
+enum MirrorState { case off, starting, on, denied, failed }
+
+enum Layout {
+    static let expandedWidth: CGFloat = 420
+    static let expandedBody: CGFloat = 116   // height below the notch
+    static let progressHeight: CGFloat = 26  // extra height while there is a progress bar
+    static let mirrorHeight: CGFloat = 226   // extra height while the mirror is open
+    static let maxFlare: CGFloat = 14        // outward curve at the top corners, when expanded
+    static let wing: CGFloat = 58            // width each side when something is live
+    static let sessionsPerCycle = 4          // a long break follows this many focus sessions
+}
+
+@MainActor
+final class Model: ObservableObject {
+    static let shared = Model()
+
+    @Published var expanded = false
+    @Published var notch = CGSize(width: 190, height: 32)
+    @Published var track: Track? {
+        didSet {
+            if oldValue?.artKey != track?.artKey { loadArtwork() }
+        }
+    }
+    @Published var artwork: NSImage?
+    @Published var progress: Progress?
+    @Published var scrub: Double?           // position in seconds while the bar is dragged
+    @Published var hud: HUD?
+    @Published var micInUse = false
+    @Published var cameraInUse = false      // by another app
+    @Published var pauseMusicOnBreaks = UserDefaults.standard.object(forKey: "pauseMusicOnBreaks") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(pauseMusicOnBreaks, forKey: "pauseMusicOnBreaks") }
+    }
+    @Published var mirror = MirrorState.off
+    @Published var now = Date()
+
+    // Pomodoro
+    @Published var phase = Phase.focus
+    @Published var phaseEnd: Date?              // set while running
+    @Published var pausedLeft: TimeInterval?    // set while paused
+    @Published var cycleDone = 0                // focus sessions finished in this cycle
+    @Published var alert: String?               // shown for a few seconds when a phase ends
+    @Published private var streakDays = UserDefaults.standard.integer(forKey: "streakDays")
+    @Published private var todayCount = UserDefaults.standard.integer(forKey: "todayCount")
+    @Published private var lastFocusDay = UserDefaults.standard.object(forKey: "lastFocusDay") as? Date
+
+    private var ticker: Timer?
+    private var mediaTimer: Timer?
+    private var readingMedia = false
+    private var artTask: Task<Void, Never>?
+    private var hudTask: Task<Void, Never>?
+    private var brightnessTimer: Timer?
+    private var privacyTimer: Timer?
+    private var brightnessLog: [Double] = []
+    private var outputDevice: AudioObjectID?
+    private var lastVolume: Double?
+    private var lastSeek = Date.distantPast
+    private var mirrorClosed = Date.distantPast
+    private var musicPausedForBreak = false
+
+    var pomodoroActive: Bool { phaseEnd != nil || pausedLeft != nil }
+
+    var hasActivity: Bool {
+        pomodoroActive || alert != nil || track?.playing == true || hud != nil || micInUse || cameraInUse
+    }
+
+    var bodyHeight: CGFloat {
+        Layout.expandedBody + (progress == nil ? 0 : Layout.progressHeight)
+    }
+
+    var size: CGSize {
+        if expanded {
+            let extra = mirror == .off ? 0 : Layout.mirrorHeight
+            return CGSize(width: Layout.expandedWidth,
+                          height: notch.height + bodyHeight + extra)
+        }
+        let wings = hasActivity ? Layout.wing * 2 : 0
+        return CGSize(width: notch.width + wings, height: notch.height)
+    }
+
+    /// How far the top corners curve outward. None when idle, so only the real notch shows.
+    var flare: CGFloat {
+        expanded ? Layout.maxFlare : (hasActivity ? 8 : 0)
+    }
+
+    // MARK: Pomodoro
+
+    var remaining: String {
+        let left = phaseEnd?.timeIntervalSince(now) ?? pausedLeft ?? phase.seconds
+        let s = max(0, Int(left.rounded(.up)))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// Days in a row with at least one finished focus session. Still alive if the last was yesterday.
+    var streak: Int {
+        guard let day = lastFocusDay else { return 0 }
+        let cal = Calendar.current
+        return cal.isDate(day, inSameDayAs: now) || isYesterday(day) ? streakDays : 0
+    }
+
+    var focusToday: Int {
+        guard let day = lastFocusDay, Calendar.current.isDate(day, inSameDayAs: now) else { return 0 }
+        return todayCount
+    }
+
+    private func isYesterday(_ day: Date) -> Bool {
+        guard let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now) else { return false }
+        return Calendar.current.isDate(day, inSameDayAs: yesterday)
+    }
+
+    func playPausePomodoro() {
+        now = Date()
+        if let end = phaseEnd {
+            pausedLeft = max(0, end.timeIntervalSince(now))
+            phaseEnd = nil
+            stopTicker()
+        } else {
+            run(for: pausedLeft ?? phase.seconds)
+        }
+    }
+
+    func skipPhase() {
+        stopPhase()
+        phase = phase == .focus ? .shortBreak : .focus
+    }
+
+    func resetPomodoro() {
+        stopPhase()
+        phase = .focus
+        cycleDone = 0
+        musicPausedForBreak = false
+    }
+
+    private func run(for seconds: TimeInterval) {
+        alert = nil
+        now = Date()
+        if pausedLeft == nil { matchMusicToPhase() }   // a new phase, not a resumed one
+        pausedLeft = nil
+        phaseEnd = now.addingTimeInterval(seconds)
+        stopTicker()
+        let t = Timer(timeInterval: 0.5, repeats: true) { _ in
+            Task { @MainActor in Model.shared.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
+    }
+
+    /// Pauses the music for a break and resumes it with focus, only if the break is what paused it.
+    private func matchMusicToPhase() {
+        guard pauseMusicOnBreaks else { return }
+        if phase != .focus {
+            guard track?.playing == true else { return }
+            music("pause")
+            musicPausedForBreak = true
+        } else if musicPausedForBreak {
+            musicPausedForBreak = false
+            if track?.playing == false { music("play") }
+        }
+    }
+
+    private func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
+    }
+
+    private func stopPhase() {
+        stopTicker()
+        phaseEnd = nil
+        pausedLeft = nil
+    }
+
+    private func tick() {
+        now = Date()
+        guard let end = phaseEnd, now >= end else { return }
+        stopPhase()
+        NSSound(named: "Glass")?.play()
+        if phase == .focus {
+            recordFocus()
+            cycleDone += 1
+            phase = cycleDone >= Layout.sessionsPerCycle ? .longBreak : .shortBreak
+            run(for: phase.seconds)     // breaks start by themselves
+            showAlert("Break")
+        } else {
+            if phase == .longBreak { cycleDone = 0 }
+            phase = .focus              // the next focus waits for you
+            showAlert("Ready")
+        }
+    }
+
+    private func recordFocus() {
+        let today = focusToday
+        if today == 0 { streakDays = streak + 1 }
+        todayCount = today + 1
+        lastFocusDay = now
+        let store = UserDefaults.standard
+        store.set(streakDays, forKey: "streakDays")
+        store.set(todayCount, forKey: "todayCount")
+        store.set(lastFocusDay, forKey: "lastFocusDay")
+    }
+
+    private func showAlert(_ text: String) {
+        alert = text
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if Model.shared.alert == text { Model.shared.alert = nil }
+        }
+    }
+
+    // MARK: Mirror
+
+    func toggleMirror() {
+        guard mirror == .off else {
+            closeMirror()
+            return
+        }
+        mirror = .starting
+        AVCaptureDevice.requestAccess(for: .video) { granted in
+            Task { @MainActor in Model.shared.cameraAnswered(granted) }
+        }
+    }
+
+    func closeMirror() {
+        guard mirror != .off else { return }
+        mirror = .off
+        mirrorClosed = Date()
+        MirrorCamera.shared.stop()
+    }
+
+    private func cameraAnswered(_ granted: Bool) {
+        guard mirror == .starting else { return }   // closed while waiting
+        guard granted else {
+            mirror = .denied
+            return
+        }
+        MirrorCamera.shared.start { running in
+            Task { @MainActor in
+                guard Model.shared.mirror == .starting else { return }
+                Model.shared.mirror = running ? .on : .failed
+            }
+        }
+    }
+
+    // MARK: Volume, brightness, microphone and camera
+
+    func listenForSystem() {
+        let changed: @Sendable () -> Void = { Task { @MainActor in Model.shared.volumeChanged() } }
+        Sound.watch(Sound.system, Sound.address(kAudioHardwarePropertyDefaultOutputDevice), changed)
+        volumeChanged()
+        brightnessTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
+            Task { @MainActor in Model.shared.checkBrightness() }
+        }
+        privacyTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            DispatchQueue.global(qos: .utility).async {
+                let mic = Sound.microphoneInUse()
+                let camera = Cameras.inUse()
+                Task { @MainActor in Model.shared.privacyRead(mic: mic, camera: camera) }
+            }
+        }
+    }
+
+    private func volumeChanged() {
+        guard let device = Sound.output else { return }
+        let level = Sound.volume(of: device)
+        if device != outputDevice {
+            // A new output: watch it, but don't show a bar just for switching.
+            outputDevice = device
+            lastVolume = level
+            let changed: @Sendable () -> Void = { Task { @MainActor in Model.shared.volumeChanged() } }
+            let out = kAudioObjectPropertyScopeOutput
+            Sound.watch(device, Sound.address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, out), changed)
+            Sound.watch(device, Sound.address(kAudioDevicePropertyMute, out), changed)
+            return
+        }
+        guard let level, level != lastVolume else { return }
+        lastVolume = level
+        show(HUD(kind: .volume, level: level))
+    }
+
+    /// Needs a quick change of 4% or more, so slow automatic adjustments stay quiet.
+    private func checkBrightness() {
+        guard let level = Screen.brightness() else {
+            brightnessLog = []
+            return
+        }
+        brightnessLog.append(level)
+        if brightnessLog.count > 4 { brightnessLog.removeFirst() }
+        if let hud, hud.kind == .brightness {
+            if abs(hud.level - level) > 0.005 { show(HUD(kind: .brightness, level: level)) }
+        } else if let old = brightnessLog.first, abs(level - old) >= 0.04 {
+            show(HUD(kind: .brightness, level: level))
+        }
+    }
+
+    private func show(_ new: HUD) {
+        hud = new
+        hudTask?.cancel()
+        hudTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            Model.shared.brightnessLog = []
+            Model.shared.hud = nil
+        }
+    }
+
+    private func privacyRead(mic: Bool, camera: Bool) {
+        if micInUse != mic { micInUse = mic }
+        // Our own mirror doesn't count, including the moment it takes to switch off.
+        let ours = mirror != .off || Date().timeIntervalSince(mirrorClosed) < 3
+        let others = camera && !ours
+        if cameraInUse != others { cameraInUse = others }
+    }
+
+    // MARK: Media
+
+    // Now Playing covers browsers and most players and is checked every 2 seconds.
+    // Spotify and Music also broadcast changes, which works even if Now Playing is unavailable.
+    func listenForMusic() {
+        refreshMedia()
+        mediaTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
+            Task { @MainActor in Model.shared.refreshMedia() }
+        }
+        let sources = [
+            ("com.spotify.client.PlaybackStateChanged", "Spotify"),
+            ("com.apple.Music.playerInfo", "Music"),
+        ]
+        for (name, app) in sources {
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main
+            ) { note in
+                let state = note.userInfo?["Player State"] as? String ?? ""
+                let title = note.userInfo?["Name"] as? String ?? ""
+                let artist = note.userInfo?["Artist"] as? String ?? ""
+                Task { @MainActor in
+                    Model.shared.musicChanged(app: app, state: state, title: title, artist: artist)
+                }
+            }
+        }
+    }
+
+    func refreshMedia() {
+        guard !readingMedia else { return }
+        readingMedia = true
+        DispatchQueue.global(qos: .utility).async {
+            let found = NowPlaying.read()
+            Task { @MainActor in Model.shared.mediaRead(found) }
+        }
+    }
+
+    private func mediaRead(_ found: (track: Track, progress: Progress?)?) {
+        readingMedia = false
+        if let found {
+            if track != found.track { track = found.track }
+            update(found.progress)
+        } else if track?.system == true {
+            track = nil
+            progress = nil
+        }
+    }
+
+    /// Skips tiny differences, so the bar moves smoothly instead of being reset every 2 seconds.
+    private func update(_ new: Progress?) {
+        guard Date().timeIntervalSince(lastSeek) > 1.5 else { return }   // the player is still catching up
+        if let new, let old = progress, new.duration == old.duration, new.rate == old.rate,
+           abs(new.start - old.position(at: new.read)) < 1 { return }
+        if progress != new { progress = new }
+    }
+
+    func seek(to seconds: Double) {
+        scrub = nil
+        guard let current = progress else { return }
+        lastSeek = Date()
+        progress = Progress(duration: current.duration, start: seconds, read: lastSeek, rate: current.rate)
+        DispatchQueue.global(qos: .userInitiated).async { NowPlaying.seek(to: seconds) }
+    }
+
+    private func musicChanged(app: String, state: String, title: String, artist: String) {
+        if track?.system == true {
+            refreshMedia()
+            return
+        }
+        let playing = state == "Playing"
+        // A pause in one player must not hide a song playing in the other.
+        if !playing, let current = track, current.app != app { return }
+        track = (state == "Stopped" || title.isEmpty)
+            ? nil
+            : Track(app: app, title: title, artist: artist, playing: playing)
+    }
+
+    /// Tries macOS first, a few times because covers often arrive late, then asks the player itself.
+    private func loadArtwork() {
+        artTask?.cancel()
+        artwork = nil
+        lastSeek = .distantPast
+        scrub = nil
+        guard let wanted = track else { return }
+        artTask = Task.detached(priority: .utility) {
+            var data: Data?
+            for _ in 0..<3 {
+                data = NowPlaying.artwork(title: wanted.title)
+                if data != nil || Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+            if data == nil, !Task.isCancelled {
+                data = await NowPlaying.artworkFromPlayer(wanted)
+            }
+            guard let found = data, !Task.isCancelled else { return }
+            await MainActor.run {
+                if Model.shared.track?.artKey == wanted.artKey {
+                    Model.shared.artwork = NSImage(data: found)
+                }
+            }
+        }
+    }
+
+    func music(_ command: String) {
+        guard let current = track else { return }
+        if current.system {
+            let code = ["play": 0, "pause": 1, "playpause": 2, "next track": 4, "previous track": 5][command] ?? 2
+            DispatchQueue.global(qos: .userInitiated).async {
+                NowPlaying.send(code)
+                Task { @MainActor in Model.shared.refreshMedia() }
+            }
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "tell application \"\(current.app)\" to \(command)"]
+        try? p.run()
+    }
+}
+
+// MARK: - Views
+
+/// Top corners curve outward into the screen edge, bottom corners are rounded as usual.
+struct NotchShape: Shape {
+    var flare: CGFloat
+    var radius: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(flare, radius) }
+        set {
+            flare = newValue.first
+            radius = newValue.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let left = rect.minX + flare
+        let right = rect.maxX - flare
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addQuadCurve(to: CGPoint(x: left, y: rect.minY + flare),
+                       control: CGPoint(x: left, y: rect.minY))
+        p.addLine(to: CGPoint(x: left, y: rect.maxY - radius))
+        p.addQuadCurve(to: CGPoint(x: left + radius, y: rect.maxY),
+                       control: CGPoint(x: left, y: rect.maxY))
+        p.addLine(to: CGPoint(x: right - radius, y: rect.maxY))
+        p.addQuadCurve(to: CGPoint(x: right, y: rect.maxY - radius),
+                       control: CGPoint(x: right, y: rect.maxY))
+        p.addLine(to: CGPoint(x: right, y: rect.minY + flare))
+        p.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY),
+                       control: CGPoint(x: right, y: rect.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+struct IslandView: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black
+            if model.expanded {
+                ExpandedView(model: model).transition(.opacity)
+            } else if model.hasActivity {
+                CompactView(model: model).transition(.opacity)
+            }
+        }
+        .frame(width: model.size.width + model.flare * 2, height: model.size.height)
+        .clipShape(NotchShape(flare: model.flare, radius: model.expanded ? 24 : 10))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea()
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.expanded)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.hasActivity)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.mirror)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.progress == nil)
+    }
+}
+
+struct ArtworkView: View {
+    let image: NSImage?
+    let side: CGFloat
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                ZStack {
+                    Color.white.opacity(0.12)
+                    Image(systemName: "music.note")
+                        .font(.system(size: side * 0.45))
+                        .foregroundStyle(.pink)
+                }
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: side * 0.2, style: .continuous))
+        .accessibilityHidden(true)
+    }
+}
+
+struct CompactView: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        HStack(spacing: 0) {
+            left.frame(width: Layout.wing)
+            Spacer(minLength: 0)
+            HStack(spacing: 5) {
+                right
+                if model.hud == nil { dots }
+            }
+            .frame(width: Layout.wing)
+        }
+        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+        .frame(width: model.size.width, height: model.notch.height)
+    }
+
+    @ViewBuilder private var dots: some View {
+        if model.micInUse || model.cameraInUse {
+            VStack(spacing: 3) {
+                if model.cameraInUse { Circle().fill(.green).frame(width: 6, height: 6) }
+                if model.micInUse { Circle().fill(.orange).frame(width: 6, height: 6) }
+            }
+            .accessibilityLabel(model.cameraInUse ? "Camera in use" : "Microphone in use")
+        }
+    }
+
+    @ViewBuilder private var left: some View {
+        if let hud = model.hud {
+            Image(systemName: hud.icon)
+        } else if model.alert != nil {
+            Image(systemName: "bell.fill").foregroundStyle(model.phase.color)
+        } else if model.pomodoroActive {
+            Image(systemName: model.pausedLeft != nil ? "pause.fill" : model.phase.icon)
+                .foregroundStyle(model.phase.color)
+        } else if model.track?.playing == true {
+            ArtworkView(image: model.artwork, side: 22)
+        } else if model.cameraInUse {
+            Image(systemName: "video.fill").foregroundStyle(.green)
+        } else {
+            Image(systemName: "mic.fill").foregroundStyle(.orange)
+        }
+    }
+
+    @ViewBuilder private var right: some View {
+        if let hud = model.hud {
+            Capsule().fill(.white.opacity(0.25))
+                .overlay(alignment: .leading) {
+                    Capsule().fill(.white).frame(width: 40 * min(1, max(0, hud.level)))
+                }
+                .clipShape(Capsule())
+                .frame(width: 40, height: 5)
+        } else if let alert = model.alert {
+            Text(alert).foregroundStyle(model.phase.color)
+        } else if model.pomodoroActive {
+            Text(model.remaining).foregroundStyle(model.phase.color)
+        } else if model.track?.playing == true {
+            Image(systemName: "waveform")
+                .symbolEffect(.variableColor.iterative, options: .repeating)
+                .foregroundStyle(.pink)
+        }
+    }
+}
+
+struct ExpandedView: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header.frame(height: model.notch.height)
+            VStack(spacing: 14) {
+                musicRow
+                if let progress = model.progress {
+                    ProgressRow(model: model, progress: progress)
+                        .padding(.vertical, -1)
+                }
+                pomodoroRow
+            }
+            .frame(height: model.bodyHeight)
+            if model.mirror != .off {
+                mirror
+                    .frame(width: Layout.expandedWidth - 40, height: Layout.mirrorHeight - 16)
+                    .background(.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.bottom, 16)
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(width: Layout.expandedWidth)
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            TimelineView(.everyMinute) { context in
+                Text(context.date, format: .dateTime.hour().minute())
+            }
+            if model.cameraInUse {
+                Image(systemName: "video.fill").foregroundStyle(.green).help("Camera in use")
+            }
+            if model.micInUse {
+                Image(systemName: "mic.fill").foregroundStyle(.orange).help("Microphone in use")
+            }
+            Spacer()
+            HStack(spacing: 3) {
+                Image(systemName: "flame.fill")
+                    .foregroundStyle(model.streak > 0 ? Color.orange : Color.white.opacity(0.4))
+                Text("\(model.streak)")
+            }
+            .help("\(model.streak)-day streak, \(model.focusToday) focus sessions today")
+            Menu {
+                Text("\(model.streak)-day streak, \(model.focusToday) today")
+                Divider()
+                Toggle("Pause music on breaks", isOn: $model.pauseMusicOnBreaks)
+                Button(SMAppService.mainApp.status == .enabled
+                       ? "Don't open at login" : "Open at login") { toggleLogin() }
+                Button("Quit NotchIsland") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "gearshape.fill")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .font(.system(size: 12, weight: .medium).monospacedDigit())
+    }
+
+    private var musicRow: some View {
+        HStack(spacing: 12) {
+            ArtworkView(image: model.artwork, side: 46)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.track?.title ?? "Nothing playing")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(model.track?.artist ?? "Play a song or video")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            if let track = model.track {
+                IconButton(icon: "backward.fill", label: "Previous") { model.music("previous track") }
+                IconButton(icon: track.playing ? "pause.fill" : "play.fill",
+                           label: track.playing ? "Pause" : "Play") { model.music("playpause") }
+                IconButton(icon: "forward.fill", label: "Next") { model.music("next track") }
+            }
+        }
+    }
+
+    private var pomodoroRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: model.phase.icon)
+                .foregroundStyle(model.phase.color)
+                .frame(width: 20)
+            Text(model.remaining)
+                .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                .foregroundStyle(model.phase.color)
+            Text(model.phase.name)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.65))
+            HStack(spacing: 4) {
+                ForEach(0..<Layout.sessionsPerCycle, id: \.self) { i in
+                    Circle()
+                        .fill(i < model.cycleDone ? Color.orange : Color.white.opacity(0.25))
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .accessibilityLabel("\(model.cycleDone) of \(Layout.sessionsPerCycle) sessions done")
+            Spacer(minLength: 4)
+            IconButton(icon: model.phaseEnd != nil ? "pause.fill" : "play.fill",
+                       label: model.phaseEnd != nil ? "Pause timer" : "Start timer") {
+                model.playPausePomodoro()
+            }
+            IconButton(icon: "forward.end.fill",
+                       label: model.phase == .focus ? "Skip to break" : "Skip break") {
+                model.skipPhase()
+            }
+            if model.pomodoroActive || model.cycleDone > 0 {
+                IconButton(icon: "arrow.counterclockwise", label: "Reset") { model.resetPomodoro() }
+            }
+            IconButton(icon: model.mirror == .off ? "camera.fill" : "xmark",
+                       label: model.mirror == .off ? "Open mirror" : "Close mirror") {
+                model.toggleMirror()
+            }
+        }
+    }
+
+    @ViewBuilder private var mirror: some View {
+        switch model.mirror {
+        case .on:
+            MirrorPreview()
+        case .denied:
+            message("Allow the camera in System Settings > Privacy & Security > Camera")
+        case .failed:
+            message("Couldn't open the camera")
+        case .starting, .off:
+            ProgressView().controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func message(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .multilineTextAlignment(.center)
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func toggleLogin() {
+        if SMAppService.mainApp.status == .enabled {
+            try? SMAppService.mainApp.unregister()
+        } else {
+            try? SMAppService.mainApp.register()
+        }
+    }
+}
+
+/// Created only once the camera is running, so its connection exists and can be flipped.
+struct MirrorPreview: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let preview = AVCaptureVideoPreviewLayer(session: MirrorCamera.shared.session)
+        preview.videoGravity = .resizeAspectFill
+        if let connection = preview.connection, connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = true
+        }
+        let view = NSView()
+        view.layer = preview
+        view.wantsLayer = true
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
+struct ProgressRow: View {
+    @ObservedObject var model: Model
+    let progress: Progress
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+            let position: Double = model.scrub ?? progress.position(at: context.date)
+            HStack(spacing: 8) {
+                Text(clock(position)).frame(width: 46, alignment: .leading)
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.2))
+                        Capsule().fill(.white)
+                            .frame(width: geo.size.width * position / progress.duration)
+                    }
+                    .frame(height: model.scrub == nil ? 4 : 7)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { model.scrub = fraction($0.location.x, geo.size.width) * progress.duration }
+                        .onEnded {
+                            model.seek(to: fraction($0.location.x, geo.size.width) * progress.duration)
+                        })
+                }
+                Text(clock(progress.duration)).frame(width: 46, alignment: .trailing)
+            }
+        }
+        .font(.system(size: 10, weight: .medium).monospacedDigit())
+        .foregroundStyle(.white.opacity(0.65))
+        .frame(height: 14)
+        .accessibilityLabel("Playback position")
+    }
+
+    private func fraction(_ x: CGFloat, _ width: CGFloat) -> Double {
+        width > 0 ? min(1, max(0, Double(x / width))) : 0
+    }
+
+    private func clock(_ seconds: Double) -> String {
+        let s = Int(seconds)
+        return s >= 3600
+            ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+            : String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+struct IconButton: View {
+    let icon: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13))
+                .frame(width: 26, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(label)
+    }
+}
+
+// MARK: - Window
+
+final class IslandPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    // AppKit would otherwise push the window below the menu bar.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+final class IslandHostingView: NSHostingView<IslandView> {
+    // Makes the first click work even though the panel never takes focus.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var panel: IslandPanel!
+    private var mouseMonitor: Any?
+    private var leaveTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        panel = IslandPanel(contentRect: .zero,
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+
+        let host = IslandHostingView(rootView: IslandView(model: Model.shared))
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        panel.contentView = host
+
+        place()
+        panel.orderFrontRegardless()
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in Main.delegate.place() }
+        }
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { _ in
+            Task { @MainActor in Main.delegate.checkMouse() }
+        }
+
+        Model.shared.listenForMusic()
+        Model.shared.listenForSystem()
+    }
+
+    /// Puts the panel over the notch, or at the top centre of a screen without one.
+    func place() {
+        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 })
+                ?? NSScreen.screens.first else { return }
+        if screen.safeAreaInsets.top > 0,
+           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            Model.shared.notch = CGSize(width: screen.frame.width - left.width - right.width,
+                                        height: screen.safeAreaInsets.top)
+        } else {
+            Model.shared.notch = CGSize(width: 190, height: 28)
+        }
+        let size = CGSize(width: Layout.expandedWidth + Layout.maxFlare * 2,
+                          height: Model.shared.notch.height + Layout.expandedBody
+                              + Layout.progressHeight + Layout.mirrorHeight)
+        panel.setFrame(NSRect(x: screen.frame.midX - size.width / 2,
+                              y: screen.frame.maxY - size.height,
+                              width: size.width, height: size.height), display: true)
+    }
+
+    func checkMouse() {
+        let size = Model.shared.size
+        // The extra margin counts the very top row of pixels as inside.
+        let island = NSRect(x: panel.frame.midX - size.width / 2,
+                            y: panel.frame.maxY - size.height,
+                            width: size.width, height: size.height).insetBy(dx: -2, dy: -2)
+        let inside = island.contains(NSEvent.mouseLocation)
+        guard inside != Model.shared.expanded else { return }
+        // Stay open while the button is held, so dragging the progress bar can't close the island.
+        if !inside, NSEvent.pressedMouseButtons != 0 { return }
+
+        Model.shared.now = Date()            // keeps the streak right after midnight
+        Model.shared.expanded = inside
+        Model.shared.scrub = nil
+        if !inside { Model.shared.closeMirror() }   // never leave the camera on unseen
+        panel.ignoresMouseEvents = !inside   // clicks pass through while collapsed
+        leaveTimer?.invalidate()
+        leaveTimer = nil
+        if inside {
+            // Global events stop while the pointer is over our own panel, so poll until it leaves.
+            leaveTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+                Task { @MainActor in Main.delegate.checkMouse() }
+            }
+        }
+    }
+}
+
+@main
+enum Main {
+    @MainActor static let delegate = AppDelegate()
+
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)   // no Dock icon
+        app.delegate = delegate
+        app.run()
+    }
+}
