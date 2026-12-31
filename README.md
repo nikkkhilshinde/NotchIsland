@@ -4,6 +4,12 @@ A small Dynamic Island for the MacBook notch, written in Swift and SwiftUI. It i
 
 Hover over the notch to open it. Move away and it shrinks back.
 
+![The island open, with a song, its progress bar and a focus timer](docs/preview-open.png)
+
+![The island closed while a song plays](docs/preview-small.png)
+
+*Pictures from the web version, which you can [try in your browser](https://nikkkhilshinde.github.io). The Mac app looks a little different and does more.*
+
 > Beta: it has only been run on one Mac so far.
 
 ## Features
