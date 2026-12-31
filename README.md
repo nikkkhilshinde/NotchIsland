@@ -11,7 +11,6 @@ Hover over the notch to open it. Move away and it shrinks back.
 - **Now playing:** title, cover art and controls for Spotify, Apple Music and browser video such as YouTube
 - **Progress bar:** drag to jump
 - **Pomodoro:** 25-minute focus sessions, automatic breaks and a daily streak. It can pause your music during breaks.
-- **Volume and brightness:** a slim bar when either changes
 - **Mic and camera dots:** orange when an app uses the mic, green for the camera
 - **Camera mirror:** a quick look at yourself before a call. Nothing is recorded.
 
@@ -38,9 +37,7 @@ For YouTube, a missing cover is downloaded from YouTube's image server. For Spot
 
 ## Limitations
 
-- It reads Now Playing and screen brightness through private Apple frameworks, so a macOS update could break either one.
-- Brightness works only for the built-in screen.
-- Apple's own volume and brightness popup still appears.
+- It reads Now Playing through a private Apple framework, so a macOS update could break it.
 
 ## Customise
 

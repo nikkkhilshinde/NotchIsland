@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import AVFoundation
-import AudioToolbox
 import CoreAudio
 import CoreMediaIO
 import ServiceManagement
@@ -184,22 +183,7 @@ enum NowPlaying {
     }
 }
 
-// MARK: - System readings
-
-struct HUD: Equatable {
-    enum Kind { case volume, brightness }
-    var kind: Kind
-    var level: Double   // 0...1
-
-    var icon: String {
-        switch kind {
-        case .brightness: return "sun.max.fill"
-        case .volume:
-            if level <= 0 { return "speaker.slash.fill" }
-            return level < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"
-        }
-    }
-}
+// MARK: - Microphone and camera use
 
 enum Sound {
     static let system = AudioObjectID(kAudioObjectSystemObject)
@@ -224,26 +208,6 @@ enum Sound {
             AudioObjectGetPropertyData(id, &addr, 0, nil, &size, $0)
         }
         return status == noErr ? value : nil
-    }
-
-    static var output: AudioObjectID? {
-        read(system, address(kAudioHardwarePropertyDefaultOutputDevice), AudioObjectID(0))
-    }
-
-    /// nil when the output has no software volume, such as many HDMI displays.
-    static func volume(of device: AudioObjectID) -> Double? {
-        let out = kAudioObjectPropertyScopeOutput
-        guard let level = read(device, address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, out),
-                               Float32(0)) else { return nil }
-        let muted = read(device, address(kAudioDevicePropertyMute, out), UInt32(0)) ?? 0
-        return muted != 0 ? 0 : Double(level)
-    }
-
-    static func watch(_ id: AudioObjectID, _ where_: AudioObjectPropertyAddress,
-                      _ changed: @escaping @Sendable () -> Void) {
-        var addr = where_
-        guard AudioObjectHasProperty(id, &addr) else { return }
-        AudioObjectAddPropertyListenerBlock(id, &addr, DispatchQueue.main) { _, _ in changed() }
     }
 
     /// True when any app is recording. Siri's always-on listener doesn't count.
@@ -286,28 +250,6 @@ enum Cameras {
             if status == 0, running != 0 { return true }
         }
         return false
-    }
-}
-
-enum Screen {
-    private typealias GetBrightness = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
-
-    // Apple has no public call for this. If it ever goes away, the brightness bar just stops showing.
-    private static let get: GetBrightness? = {
-        let path = "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
-        guard let lib = dlopen(path, RTLD_LAZY),
-              let symbol = dlsym(lib, "DisplayServicesGetBrightness") else { return nil }
-        return unsafeBitCast(symbol, to: GetBrightness.self)
-    }()
-
-    static func brightness() -> Double? {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 8)
-        var count: UInt32 = 0
-        guard let get, CGGetOnlineDisplayList(8, &ids, &count) == .success,
-              let builtIn = ids.prefix(Int(count)).first(where: { CGDisplayIsBuiltin($0) != 0 }),
-              CGDisplayIsAsleep(builtIn) == 0 else { return nil }
-        var level: Float = 0
-        return get(builtIn, &level) == 0 ? Double(level) : nil
     }
 }
 
@@ -387,7 +329,6 @@ final class Model: ObservableObject {
     @Published var artwork: NSImage?
     @Published var progress: Progress?
     @Published var scrub: Double?           // position in seconds while the bar is dragged
-    @Published var hud: HUD?
     @Published var micInUse = false
     @Published var cameraInUse = false      // by another app
     @Published var pauseMusicOnBreaks = UserDefaults.standard.object(forKey: "pauseMusicOnBreaks") as? Bool ?? true {
@@ -410,12 +351,7 @@ final class Model: ObservableObject {
     private var mediaTimer: Timer?
     private var readingMedia = false
     private var artTask: Task<Void, Never>?
-    private var hudTask: Task<Void, Never>?
-    private var brightnessTimer: Timer?
     private var privacyTimer: Timer?
-    private var brightnessLog: [Double] = []
-    private var outputDevice: AudioObjectID?
-    private var lastVolume: Double?
     private var lastSeek = Date.distantPast
     private var mirrorClosed = Date.distantPast
     private var musicPausedForBreak = false
@@ -423,7 +359,7 @@ final class Model: ObservableObject {
     var pomodoroActive: Bool { phaseEnd != nil || pausedLeft != nil }
 
     var hasActivity: Bool {
-        pomodoroActive || alert != nil || track?.playing == true || hud != nil || micInUse || cameraInUse
+        pomodoroActive || alert != nil || track?.playing == true || micInUse || cameraInUse
     }
 
     var bodyHeight: CGFloat {
@@ -602,65 +538,15 @@ final class Model: ObservableObject {
         }
     }
 
-    // MARK: Volume, brightness, microphone and camera
+    // MARK: Microphone and camera
 
-    func listenForSystem() {
-        let changed: @Sendable () -> Void = { Task { @MainActor in Model.shared.volumeChanged() } }
-        Sound.watch(Sound.system, Sound.address(kAudioHardwarePropertyDefaultOutputDevice), changed)
-        volumeChanged()
-        brightnessTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
-            Task { @MainActor in Model.shared.checkBrightness() }
-        }
+    func watchMicAndCamera() {
         privacyTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             DispatchQueue.global(qos: .utility).async {
                 let mic = Sound.microphoneInUse()
                 let camera = Cameras.inUse()
                 Task { @MainActor in Model.shared.privacyRead(mic: mic, camera: camera) }
             }
-        }
-    }
-
-    private func volumeChanged() {
-        guard let device = Sound.output else { return }
-        let level = Sound.volume(of: device)
-        if device != outputDevice {
-            // A new output: watch it, but don't show a bar just for switching.
-            outputDevice = device
-            lastVolume = level
-            let changed: @Sendable () -> Void = { Task { @MainActor in Model.shared.volumeChanged() } }
-            let out = kAudioObjectPropertyScopeOutput
-            Sound.watch(device, Sound.address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, out), changed)
-            Sound.watch(device, Sound.address(kAudioDevicePropertyMute, out), changed)
-            return
-        }
-        guard let level, level != lastVolume else { return }
-        lastVolume = level
-        show(HUD(kind: .volume, level: level))
-    }
-
-    /// Needs a quick change of 4% or more, so slow automatic adjustments stay quiet.
-    private func checkBrightness() {
-        guard let level = Screen.brightness() else {
-            brightnessLog = []
-            return
-        }
-        brightnessLog.append(level)
-        if brightnessLog.count > 4 { brightnessLog.removeFirst() }
-        if let hud, hud.kind == .brightness {
-            if abs(hud.level - level) > 0.005 { show(HUD(kind: .brightness, level: level)) }
-        } else if let old = brightnessLog.first, abs(level - old) >= 0.04 {
-            show(HUD(kind: .brightness, level: level))
-        }
-    }
-
-    private func show(_ new: HUD) {
-        hud = new
-        hudTask?.cancel()
-        hudTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            Model.shared.brightnessLog = []
-            Model.shared.hud = nil
         }
     }
 
@@ -884,7 +770,7 @@ struct CompactView: View {
             Spacer(minLength: 0)
             HStack(spacing: 5) {
                 right
-                if model.hud == nil { dots }
+                dots
             }
             .frame(width: Layout.wing)
         }
@@ -903,9 +789,7 @@ struct CompactView: View {
     }
 
     @ViewBuilder private var left: some View {
-        if let hud = model.hud {
-            Image(systemName: hud.icon)
-        } else if model.alert != nil {
+        if model.alert != nil {
             Image(systemName: "bell.fill").foregroundStyle(model.phase.color)
         } else if model.pomodoroActive {
             Image(systemName: model.pausedLeft != nil ? "pause.fill" : model.phase.icon)
@@ -920,14 +804,7 @@ struct CompactView: View {
     }
 
     @ViewBuilder private var right: some View {
-        if let hud = model.hud {
-            Capsule().fill(.white.opacity(0.25))
-                .overlay(alignment: .leading) {
-                    Capsule().fill(.white).frame(width: 40 * min(1, max(0, hud.level)))
-                }
-                .clipShape(Capsule())
-                .frame(width: 40, height: 5)
-        } else if let alert = model.alert {
+        if let alert = model.alert {
             Text(alert).foregroundStyle(model.phase.color)
         } else if model.pomodoroActive {
             Text(model.remaining).foregroundStyle(model.phase.color)
@@ -1222,7 +1099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         Model.shared.listenForMusic()
-        Model.shared.listenForSystem()
+        Model.shared.watchMicAndCamera()
     }
 
     /// Puts the panel over the notch, or at the top centre of a screen without one.
