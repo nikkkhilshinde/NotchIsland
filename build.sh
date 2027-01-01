@@ -26,11 +26,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>local.notchisland</string>
   <key>CFBundleName</key><string>NotchIsland</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>3.2</string>
+  <key>CFBundleShortVersionString</key><string>3.3</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Lets the island control your music and find the cover for what is playing.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Lets the island control your music, find its cover and open the tab that is playing.</string>
   <key>NSCameraUsageDescription</key><string>Shows you in the camera mirror. Nothing is recorded.</string>
 </dict></plist>
 PLIST

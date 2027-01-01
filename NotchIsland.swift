@@ -14,6 +14,7 @@ struct Track: Equatable {
     var artist: String
     var playing: Bool
     var system = false   // read from macOS Now Playing (covers browsers)
+    var bundle = ""      // the player's bundle id, e.g. "com.google.Chrome"
 
     var artKey: String { title + "|" + artist }
 }
@@ -47,6 +48,10 @@ enum NowPlaying {
         const get = k => ObjC.unwrap(info.valueForKey('kMRMediaRemoteNowPlayingInfo' + k));
         let app = '';
         try { app = ObjC.unwrap(R.localNowPlayingPlayerPath.client.displayName) || ''; } catch (e) {}
+        // Safari plays through a helper process, so its parent is the app to go back to.
+        let bundle = '', parent = '';
+        try { bundle = ObjC.unwrap(R.localNowPlayingPlayerPath.client.bundleIdentifier) || ''; } catch (e) {}
+        try { parent = ObjC.unwrap(R.localNowPlayingPlayerPath.client.parentApplicationBundleIdentifier) || ''; } catch (e) {}
         const rate = get('PlaybackRate') || 0;
         const stamp = info.valueForKey('kMRMediaRemoteNowPlayingInfoTimestamp');
         let position = get('ElapsedTime') || 0;
@@ -54,7 +59,7 @@ enum NowPlaying {
         if (rate > 0 && !stamp.isNil()) position += (Date.now() / 1000 - stamp.timeIntervalSince1970) * rate;
         return JSON.stringify({
           duration: get('Duration') || 0, position: position, rate: rate,
-          app: app, title: get('Title') || '', artist: get('Artist') || '',
+          bundle: parent || bundle, app: app, title: get('Title') || '', artist: get('Artist') || '',
           playing: rate > 0
         });
       } catch (e) { return '{}'; }
@@ -69,7 +74,8 @@ enum NowPlaying {
         let app = json["app"] as? String ?? ""
         let artist = json["artist"] as? String ?? ""
         let track = Track(app: app, title: title, artist: artist.isEmpty ? app : artist,
-                          playing: json["playing"] as? Bool ?? false, system: true)
+                          playing: json["playing"] as? Bool ?? false, system: true,
+                          bundle: json["bundle"] as? String ?? "")
         // Live streams have no usable length, so they get no bar.
         var progress: Progress?
         if let duration = json["duration"] as? Double, duration > 1, duration < 360_000 {
@@ -163,6 +169,55 @@ enum NowPlaying {
         ObjC.bindFunction('MRMediaRemoteSetElapsedTime', ['void', ['double']]);
         function run(argv) { $.MRMediaRemoteSetElapsedTime(parseFloat(argv[0])); delay(0.2); }
         """, [String(seconds)])
+    }
+
+    static let browsers: Set<String> = [
+        "com.apple.Safari", "com.google.Chrome", "com.brave.Browser",
+        "com.microsoft.edgemac", "com.vivaldi.Vivaldi", "company.thebrowser.Browser",
+    ]
+
+    /// Browsers don't say which tab is playing, so tabs are matched by title.
+    private static let tabs = """
+    const same = (tab, title) => (tab || '').toLowerCase().includes(title.toLowerCase().trim());
+    const nameOf = (id, tab) => id === 'com.apple.Safari' ? tab.name() : tab.title();
+    """
+
+    /// True when the tab in front of the browser's front window is the one playing.
+    static func isPlayingTabInFront(_ track: Track) -> Bool {
+        text(osascript(tabs + """
+
+        function run(argv) {
+          const w = Application(argv[0]).windows[0];
+          const tab = argv[0] === 'com.apple.Safari' ? w.currentTab : w.activeTab;
+          return same(nameOf(argv[0], tab), argv[1]) ? 'yes' : 'no';
+        }
+        """, [track.bundle, track.title], timeout: 60)) == "yes"
+    }
+
+    /// Brings the playing tab to the front. False if no tab matches or access was refused.
+    static func showPlayingTab(_ track: Track) -> Bool {
+        text(osascript(tabs + """
+
+        function run(argv) {
+          const id = argv[0], app = Application(id);
+          for (const w of app.windows()) {
+            let list = [];
+            try { list = w.tabs(); } catch (e) { continue; }
+            for (let i = 0; i < list.length; i++) {
+              if (!same(nameOf(id, list[i]), argv[1])) continue;
+              if (id === 'com.apple.Safari') w.currentTab = list[i];
+              else if (id === 'company.thebrowser.Browser') list[i].select();
+              else w.activeTabIndex = i + 1;
+              try { if (w.minimized()) w.minimized = false; } catch (e) {}
+              try { if (w.miniaturized()) w.miniaturized = false; } catch (e) {}
+              try { w.index = 1; } catch (e) {}
+              app.activate();
+              return 'yes';
+            }
+          }
+          return 'no';
+        }
+        """, [track.bundle, track.title], timeout: 60)) == "yes"
     }
 
     /// Blocks until the script ends, so call it off the main thread.
@@ -325,9 +380,15 @@ final class Model: ObservableObject {
     @Published var track: Track? {
         didSet {
             if oldValue?.artKey != track?.artKey { loadArtwork() }
+            if oldValue != track {
+                // Assume the best until the tab is checked, so the island doesn't flash up.
+                viewingSource = sourceIsFrontApp
+                checkSource()
+            }
         }
     }
     @Published var artwork: NSImage?
+    @Published var viewingSource = false    // the tab or app that is playing is in front
     @Published var progress: Progress?
     @Published var scrub: Double?           // position in seconds while the bar is dragged
     @Published var micInUse = false
@@ -351,6 +412,8 @@ final class Model: ObservableObject {
     private var ticker: Timer?
     private var mediaTimer: Timer?
     private var readingMedia = false
+    private var sourceTimer: Timer?
+    private var checkingSource = false
     private var artTask: Task<Void, Never>?
     private var privacyTimer: Timer?
     private var lastSeek = Date.distantPast
@@ -359,8 +422,11 @@ final class Model: ObservableObject {
 
     var pomodoroActive: Bool { phaseEnd != nil || pausedLeft != nil }
 
+    /// Music only needs the island when you can't already see what is playing.
+    var showsMusic: Bool { track?.playing == true && !viewingSource }
+
     var hasActivity: Bool {
-        pomodoroActive || alert != nil || track?.playing == true || micInUse || cameraInUse
+        pomodoroActive || alert != nil || showsMusic || micInUse || cameraInUse
     }
 
     var bodyHeight: CGFloat {
@@ -586,6 +652,69 @@ final class Model: ObservableObject {
         }
     }
 
+    // MARK: Going back to what is playing
+
+    private var sourceIsFrontApp: Bool {
+        guard let id = track?.bundle, !id.isEmpty else { return false }
+        return NSWorkspace.shared.frontmostApplication?.bundleIdentifier == id
+    }
+
+    func watchSource() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in Model.shared.checkSource() }
+        }
+        // Switching tabs sends no notification, so look once a second.
+        sourceTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in Model.shared.checkSource() }
+        }
+    }
+
+    /// Only asks the browser while it is in front and playing, so it costs nothing otherwise.
+    func checkSource() {
+        guard let current = track, current.playing, sourceIsFrontApp else {
+            setViewing(false)
+            return
+        }
+        guard NowPlaying.browsers.contains(current.bundle) else {
+            // Firefox can't be asked about its tabs, so keep showing the island there.
+            setViewing(current.bundle != "org.mozilla.firefox")
+            return
+        }
+        guard !checkingSource else { return }
+        checkingSource = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let inFront = NowPlaying.isPlayingTabInFront(current)
+            Task { @MainActor in
+                let model = Model.shared
+                model.checkingSource = false
+                // Ignore the answer if the song or the front app changed meanwhile.
+                guard model.track == current, model.sourceIsFrontApp else { return }
+                model.setViewing(inFront)
+            }
+        }
+    }
+
+    private func setViewing(_ value: Bool) {
+        if viewingSource != value { viewingSource = value }
+    }
+
+    func openSource() {
+        guard let current = track, !current.bundle.isEmpty else { return }
+        Main.delegate.dismiss()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if NowPlaying.browsers.contains(current.bundle), NowPlaying.showPlayingTab(current) { return }
+            Task { @MainActor in
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: current.bundle)
+                else { return }
+                let options = NSWorkspace.OpenConfiguration()
+                options.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: options, completionHandler: nil)
+            }
+        }
+    }
+
     func refreshMedia() {
         guard !readingMedia else { return }
         readingMedia = true
@@ -632,7 +761,8 @@ final class Model: ObservableObject {
         if !playing, let current = track, current.app != app { return }
         track = (state == "Stopped" || title.isEmpty)
             ? nil
-            : Track(app: app, title: title, artist: artist, playing: playing)
+            : Track(app: app, title: title, artist: artist, playing: playing,
+                    bundle: app == "Spotify" ? "com.spotify.client" : "com.apple.Music")
     }
 
     /// Tries macOS first, a few times because covers often arrive late, then asks the player itself.
@@ -795,7 +925,7 @@ struct CompactView: View {
         } else if model.pomodoroActive {
             Image(systemName: model.pausedLeft != nil ? "pause.fill" : model.phase.icon)
                 .foregroundStyle(model.phase.color)
-        } else if model.track?.playing == true {
+        } else if model.showsMusic {
             ArtworkView(image: model.artwork, side: 22)
         } else if model.cameraInUse {
             Image(systemName: "video.fill").foregroundStyle(.green)
@@ -809,7 +939,7 @@ struct CompactView: View {
             Text(alert).foregroundStyle(model.phase.color)
         } else if model.pomodoroActive {
             Text(model.remaining).foregroundStyle(model.phase.color)
-        } else if model.track?.playing == true {
+        } else if model.showsMusic {
             Image(systemName: "waveform")
                 .symbolEffect(.variableColor.iterative, options: .repeating)
                 .foregroundStyle(.pink)
@@ -830,6 +960,8 @@ struct ExpandedView: View {
                         .padding(.vertical, -1)
                 }
                 pomodoroRow
+                    .contentShape(Rectangle())
+                    .onTapGesture {}    // a near miss on a timer button shouldn't switch apps
             }
             .frame(height: model.bodyHeight)
             if model.mirror != .off {
@@ -838,10 +970,13 @@ struct ExpandedView: View {
                     .background(.white.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .padding(.bottom, 16)
+                    .onTapGesture {}
             }
         }
         .padding(.horizontal, 20)
         .frame(width: Layout.expandedWidth)
+        .contentShape(Rectangle())
+        .onTapGesture { model.openSource() }
     }
 
     private var header: some View {
@@ -881,16 +1016,24 @@ struct ExpandedView: View {
 
     private var musicRow: some View {
         HStack(spacing: 12) {
-            ArtworkView(image: model.artwork, side: 46)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.track?.title ?? "Nothing playing")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(model.track?.artist ?? "Play a song or video")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.65))
+            Button { model.openSource() } label: {
+                HStack(spacing: 12) {
+                    ArtworkView(image: model.artwork, side: 46)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.track?.title ?? "Nothing playing")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(model.track?.artist ?? "Play a song or video")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                    .lineLimit(1)
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
             }
-            .lineLimit(1)
-            Spacer(minLength: 8)
+            .buttonStyle(.plain)
+            .disabled(model.track == nil)
+            .help(model.track.map { "Go to \($0.app)" } ?? "")
             if let track = model.track {
                 IconButton(icon: "backward.fill", label: "Previous") { model.music("previous track") }
                 IconButton(icon: track.playing ? "pause.fill" : "play.fill",
@@ -1101,6 +1244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: IslandPanel!
     private var mouseMonitor: Any?
     private var leaveTimer: Timer?
+    private var dismissed = false   // closed by a click; stays closed until the pointer leaves
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         panel = IslandPanel(contentRect: .zero,
@@ -1145,6 +1289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         Model.shared.listenForMusic()
+        Model.shared.watchSource()
         Model.shared.watchMicAndCamera()
     }
 
@@ -1163,6 +1308,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+    }
+
+    func dismiss() {
+        dismissed = true
+        collapse()
     }
 
     private func collapse() {
@@ -1200,7 +1350,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             y: panel.frame.maxY - size.height,
                             width: size.width, height: size.height).insetBy(dx: -2, dy: -2)
         let inside = island.contains(NSEvent.mouseLocation)
-        guard inside != Model.shared.expanded else { return }
+        if !inside { dismissed = false }
+        guard !dismissed, inside != Model.shared.expanded else { return }
         // Stay open while the button is held, so dragging the progress bar can't close the island.
         if !inside, NSEvent.pressedMouseButtons != 0 { return }
 
