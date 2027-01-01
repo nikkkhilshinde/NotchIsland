@@ -27,10 +27,19 @@ Hover over the notch to open it. Move away and it shrinks back.
 **[Download NotchIsland](https://github.com/nikkkhilshinde/NotchIsland/releases/latest/download/NotchIsland.zip)** (macOS 14 or later, Apple silicon or Intel)
 
 1. Unzip it and drag `NotchIsland.app` to your Applications folder.
-2. Open it. macOS will block it the first time, because it isn't signed with a paid Apple developer account.
-3. Go to System Settings > Privacy & Security, scroll down and click **Open Anyway**.
+2. Open it. macOS says it can't check the app and won't open it. Click **Done**, not Move to Trash.
+3. Open **System Settings > Privacy & Security** and scroll down to Security. Next to the message about NotchIsland, click **Open Anyway** and confirm.
+4. The island opens by itself and says **NotchIsland is ready**. There is no installer and no Dock icon, as it lives in the notch.
 
-You need to do step 3 once for each version you download. To quit or open it at login, use the gear icon in the island.
+If you missed the message, open the app again. It tells you that it is running.
+
+To quit or open it at login, hover over the notch and use the gear icon.
+
+### Why does macOS block it?
+
+macOS opens a downloaded app without this step only if its developer has a paid Apple account ($99 a year) and Apple has scanned the app. NotchIsland is a free hobby project without that account, so macOS can't confirm who made it. The warning doesn't mean that anything harmful was found.
+
+**Open Anyway** tells your Mac that you trust this copy. Do that only for a copy from [this repo's releases](https://github.com/nikkkhilshinde/NotchIsland/releases), which GitHub builds from the code you see here. You need to do it again after each update. To avoid it, build the app yourself as described below.
 
 On a Mac without a notch, it shows as a black pill at the top of the screen.
 

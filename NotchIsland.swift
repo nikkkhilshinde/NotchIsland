@@ -362,6 +362,36 @@ enum Phase {
     var seconds: TimeInterval { Double(minutes) * 60 }
 }
 
+/// What the island says when it opens by itself, so people can see that it is running.
+struct Welcome: Equatable {
+    var title: String
+    var detail: String
+    var misplaced: Bool     // opened from Downloads rather than Applications
+
+    enum Reason { case installed, updated, alreadyRunning }
+
+    init(_ reason: Reason, hasNotch: Bool) {
+        let path = Bundle.main.bundlePath
+        // macOS runs a freshly downloaded app from a temporary copy until it is moved.
+        misplaced = path.contains("/AppTranslocation/") || path.hasPrefix(NSHomeDirectory() + "/Downloads/")
+        switch reason {
+        case .installed: title = "NotchIsland is ready"
+        case .updated: title = "NotchIsland is now version \(Welcome.version)"
+        case .alreadyRunning: title = "NotchIsland is running"
+        }
+        if misplaced {
+            detail = "It works, but it's still in Downloads. To keep it, quit, drag it to your Applications folder and open it again."
+        } else {
+            let place = hasNotch ? "It lives in your notch." : "It lives up here."
+            detail = "\(place) Move your pointer here any time for your music, a focus timer and a mirror."
+        }
+    }
+
+    static var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
+}
+
 enum MirrorState { case off, starting, on, denied, failed }
 
 enum Layout {
@@ -379,6 +409,7 @@ final class Model: ObservableObject {
     static let shared = Model()
 
     @Published var expanded = false
+    @Published var welcome: Welcome?
     @Published var notch = CGSize(width: 190, height: 32)
     @Published var track: Track? {
         didSet {
@@ -433,7 +464,7 @@ final class Model: ObservableObject {
     }
 
     var bodyHeight: CGFloat {
-        Layout.expandedBody + (progress == nil ? 0 : Layout.progressHeight)
+        Layout.expandedBody + (progress == nil && welcome == nil ? 0 : Layout.progressHeight)
     }
 
     var size: CGSize {
@@ -853,7 +884,9 @@ struct IslandView: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color.black
-            if model.expanded {
+            if model.expanded, let welcome = model.welcome {
+                WelcomeView(model: model, welcome: welcome).transition(.opacity)
+            } else if model.expanded {
                 ExpandedView(model: model).transition(.opacity)
             } else if model.hasActivity {
                 CompactView(model: model).transition(.opacity)
@@ -947,6 +980,50 @@ struct CompactView: View {
                 .symbolEffect(.variableColor.iterative, options: .repeating)
                 .foregroundStyle(.pink)
         }
+    }
+}
+
+struct WelcomeView: View {
+    @ObservedObject var model: Model
+    let welcome: Welcome
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text(welcome.title).font(.system(size: 15, weight: .semibold))
+            }
+            Text(welcome.detail)
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.75))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                if welcome.misplaced {
+                    pill("Quit") { NSApp.terminate(nil) }
+                } else if SMAppService.mainApp.status != .enabled {
+                    pill("Open at login") {
+                        try? SMAppService.mainApp.register()
+                        Main.delegate.endWelcome()
+                    }
+                }
+                pill("Got it") { Main.delegate.endWelcome() }
+            }
+        }
+        .padding(.top, model.notch.height)
+        .padding(.horizontal, 24)
+        .frame(width: Layout.expandedWidth, height: model.size.height, alignment: .leading)
+    }
+
+    private func pill(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.16), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1247,6 +1324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: IslandPanel!
     private var mouseMonitor: Any?
     private var leaveTimer: Timer?
+    private var welcomeTimer: Timer?
     private var dismissed = false   // closed by a click; stays closed until the pointer leaves
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1294,6 +1372,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Model.shared.listenForMusic()
         Model.shared.watchSource()
         Model.shared.watchMicAndCamera()
+
+        // Say hello on the first launch, and once after each update.
+        let store = UserDefaults.standard
+        let last = store.string(forKey: "welcomedVersion")
+        if last != Welcome.version {
+            store.set(Welcome.version, forKey: "welcomedVersion")
+            welcome(last == nil ? .installed : .updated)
+        }
+    }
+
+    /// Opening the app again while it runs would otherwise look as if nothing happened.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        welcome(.alreadyRunning)
+        return false
+    }
+
+    private func welcome(_ reason: Welcome.Reason) {
+        Model.shared.closeMirror()
+        Model.shared.welcome = Welcome(reason, hasNotch: (islandScreen?.safeAreaInsets.top ?? 0) > 0)
+        presentWelcome()
+    }
+
+    /// Does nothing in full screen. The message then appears once the island is back.
+    private func presentWelcome() {
+        guard Model.shared.welcome != nil, panel.isVisible else { return }
+        leaveTimer?.invalidate()
+        leaveTimer = nil
+        Model.shared.expanded = true
+        panel.ignoresMouseEvents = false
+        welcomeTimer?.invalidate()
+        welcomeTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { _ in
+            Task { @MainActor in Main.delegate.endWelcome() }
+        }
+    }
+
+    func endWelcome() {
+        welcomeTimer?.invalidate()
+        welcomeTimer = nil
+        guard Model.shared.welcome != nil else { return }
+        dismiss()
+        Model.shared.welcome = nil
     }
 
     /// The screen with a notch, or the main one if none has.
@@ -1306,10 +1425,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let screen = islandScreen else { return }
         if Spaces.isFullScreen(on: screen) {
             guard panel.isVisible else { return }
+            welcomeTimer?.invalidate()
             collapse()
             panel.orderOut(nil)
         } else if !panel.isVisible {
             panel.orderFrontRegardless()
+            presentWelcome()
         }
     }
 
@@ -1346,7 +1467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func checkMouse() {
-        guard panel.isVisible else { return }
+        guard panel.isVisible, Model.shared.welcome == nil else { return }
         let size = Model.shared.size
         // The extra margin counts the very top row of pixels as inside.
         let island = NSRect(x: panel.frame.midX - size.width / 2,

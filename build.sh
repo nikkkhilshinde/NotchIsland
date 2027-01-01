@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="3.4"
+VERSION="3.5"
 MODE="${1:-}"
 
 if [ -n "$MODE" ] && [ "$MODE" != "--zip" ]; then
