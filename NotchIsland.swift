@@ -115,7 +115,8 @@ enum NowPlaying {
                   let start = out.range(of: "data ") else { return nil }
             return hex(out[start.upperBound...].dropFirst(4).prefix { $0.isHexDigit })
         case "Safari", "Google Chrome", "Brave Browser", "Microsoft Edge", "Arc":
-            guard let id = text(osascript("""
+            guard let id = text(osascript(tabs + """
+
             function run(argv) {
               for (const w of Application(argv[0]).windows()) {
                 let tabs = [];
@@ -123,7 +124,7 @@ enum NowPlaying {
                 for (const t of tabs) {
                   const m = /youtube\\.com\\/(?:watch\\?(?:.*&)?v=|shorts\\/)([\\w-]{11})/.exec(t.url() || '');
                   const name = argv[0] === 'Safari' ? t.name() : t.title();
-                  if (m && name.includes(argv[1])) return m[1];
+                  if (m && same(name, argv[1])) return m[1];
                 }
               }
               return '';
@@ -177,8 +178,10 @@ enum NowPlaying {
     ]
 
     /// Browsers don't say which tab is playing, so tabs are matched by title.
+    /// Spacing is ignored, because tab titles collapse double spaces and Now Playing doesn't.
     private static let tabs = """
-    const same = (tab, title) => (tab || '').toLowerCase().includes(title.toLowerCase().trim());
+    const plain = s => (s || '').normalize('NFKC').replace(/[\\s\\u200b-\\u200f\\ufeff]+/g, ' ').trim().toLowerCase();
+    const same = (tab, title) => plain(title) !== '' && plain(tab).includes(plain(title));
     const nameOf = (id, tab) => id === 'com.apple.Safari' ? tab.name() : tab.title();
     """
 
