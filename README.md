@@ -35,6 +35,12 @@ If you missed the message, open the app again. It tells you that it is running.
 
 To quit or open it at login, hover over the notch and use the gear icon.
 
+### Updating
+
+Quit the old version first, from the gear icon in the island. Then replace it in your Applications folder with the new download, and allow it again as in step 3.
+
+If macOS says the app can't be opened, with the number -47, an old copy is probably still running. Run `pkill -x NotchIsland` in Terminal and open the new one again.
+
 ### Why does macOS block it?
 
 macOS opens a downloaded app without this step only if its developer has a paid Apple account ($99 a year) and Apple has scanned the app. NotchIsland is a free hobby project without that account, so macOS can't confirm who made it. The warning doesn't mean that anything harmful was found.
