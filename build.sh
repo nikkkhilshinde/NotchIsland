@@ -1,8 +1,17 @@
 #!/bin/bash
-# Builds NotchIsland.app into ~/Applications and opens it. Needs macOS 14 or later.
+# Builds NotchIsland. Needs Apple's command line tools and macOS 14 or later.
+#   bash build.sh         build for this Mac, install in ~/Applications and open it
+#   bash build.sh --zip   build for Apple silicon and Intel, and write NotchIsland.zip
 set -euo pipefail
 cd "$(dirname "$0")"
 
+VERSION="3.4"
+MODE="${1:-}"
+
+if [ -n "$MODE" ] && [ "$MODE" != "--zip" ]; then
+  echo "Unknown option: $MODE. Use no option, or --zip."
+  exit 1
+fi
 if ! xcode-select -p >/dev/null 2>&1; then
   echo "Apple's command line tools are missing. Run: xcode-select --install"
   exit 1
@@ -13,12 +22,18 @@ trap 'rm -rf "$BUILD"' EXIT
 APP="$BUILD/NotchIsland.app"
 mkdir -p "$APP/Contents/MacOS"
 
-echo "Compiling..."
-xcrun swiftc -O -parse-as-library -swift-version 5 \
-  -target "$(uname -m)-apple-macos14.0" \
-  NotchIsland.swift -o "$APP/Contents/MacOS/NotchIsland"
+if [ "$MODE" = "--zip" ]; then ARCHS="arm64 x86_64"; else ARCHS="$(uname -m)"; fi
+PARTS=()
+for ARCH in $ARCHS; do
+  echo "Compiling for $ARCH..."
+  xcrun swiftc -O -parse-as-library -swift-version 5 \
+    -target "$ARCH-apple-macos14.0" \
+    NotchIsland.swift -o "$BUILD/NotchIsland-$ARCH"
+  PARTS+=("$BUILD/NotchIsland-$ARCH")
+done
+xcrun lipo -create "${PARTS[@]}" -output "$APP/Contents/MacOS/NotchIsland"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -26,8 +41,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>local.notchisland</string>
   <key>CFBundleName</key><string>NotchIsland</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>3.3.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Lets the island control your music, find its cover and open the tab that is playing.</string>
@@ -36,6 +51,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --sign - "$APP"
+
+if [ "$MODE" = "--zip" ]; then
+  rm -f NotchIsland.zip
+  ditto -c -k --keepParent "$APP" NotchIsland.zip
+  echo "Wrote NotchIsland.zip, version $VERSION."
+  exit 0
+fi
 
 DEST="$HOME/Applications/NotchIsland.app"
 mkdir -p "$HOME/Applications"

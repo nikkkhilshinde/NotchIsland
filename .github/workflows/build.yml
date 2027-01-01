@@ -1,0 +1,67 @@
+name: Build
+
+# Every push to main is compiled. A new VERSION in build.sh also becomes a release.
+on:
+  push:
+    branches: [main]
+    paths: [NotchIsland.swift, build.sh, .github/workflows/build.yml]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the command line tools, as users do, not full Xcode
+        run: |
+          if [ -d /Library/Developer/CommandLineTools ]; then
+            sudo xcode-select -s /Library/Developer/CommandLineTools
+          fi
+          xcode-select -p
+          xcrun swiftc --version
+      - name: Build
+        run: bash build.sh --zip
+      - name: Check the app
+        run: |
+          ditto -x -k NotchIsland.zip check
+          codesign --verify --strict check/NotchIsland.app
+          lipo -archs check/NotchIsland.app/Contents/MacOS/NotchIsland
+          plutil -lint check/NotchIsland.app/Contents/Info.plist
+          check/NotchIsland.app/Contents/MacOS/NotchIsland & pid=$!
+          sleep 5
+          kill -0 "$pid" && echo "Starts and keeps running" && kill "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NotchIsland
+          path: NotchIsland.zip
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: NotchIsland
+      - name: Release if the version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' build.sh)"
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION is already released."
+            exit 0
+          fi
+          gh release create "v$VERSION" NotchIsland.zip --target "$GITHUB_SHA" \
+            --title "NotchIsland $VERSION" --generate-notes
