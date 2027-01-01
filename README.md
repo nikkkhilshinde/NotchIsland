@@ -26,10 +26,10 @@ Hover over the notch to open it. Move away and it shrinks back.
 
 **[Download NotchIsland](https://github.com/nikkkhilshinde/NotchIsland/releases/latest/download/NotchIsland.zip)** (macOS 14 or later, Apple silicon or Intel)
 
-1. Unzip it and drag `NotchIsland.app` to your Applications folder.
-2. Open it. macOS says it can't check the app and won't open it. Click **Done**, not Move to Trash.
+1. Unzip it.
+2. Open `NotchIsland.app`. macOS says it can't check the app and won't open it. Click **Done**, not Move to Trash.
 3. Open **System Settings > Privacy & Security** and scroll down to Security. Next to the message about NotchIsland, click **Open Anyway** and confirm.
-4. The island opens by itself and says **NotchIsland is ready**. There is no installer and no Dock icon, as it lives in the notch.
+4. The island opens by itself and says **NotchIsland is ready**. Click **Move to Applications** and it moves itself there. There is no installer and no Dock icon, as it lives in the notch.
 
 If you missed the message, open the app again. It tells you that it is running.
 
@@ -37,15 +37,17 @@ To quit or open it at login, hover over the notch and use the gear icon.
 
 ### Updating
 
-Quit the old version first, from the gear icon in the island. Then replace it in your Applications folder with the new download, and allow it again as in step 3.
+The island tells you when a new version is out. Click **Update now**, and it downloads the new version, replaces itself and reopens. You can also choose **Check for updates** from the gear icon.
 
-If macOS says the app can't be opened, with the number -47, an old copy is probably still running. Run `pkill -x NotchIsland` in Terminal and open the new one again.
+It installs only a download that matches the checksum GitHub lists for it. macOS may ask for the camera and automation permissions again after an update.
+
+Versions before 3.6 can't update themselves. Quit the old one and download the new one once. If macOS then shows error -47, an old copy is probably still running: run `pkill -x NotchIsland` in Terminal and try again.
 
 ### Why does macOS block it?
 
 macOS opens a downloaded app without this step only if its developer has a paid Apple account ($99 a year) and Apple has scanned the app. NotchIsland is a free hobby project without that account, so macOS can't confirm who made it. The warning doesn't mean that anything harmful was found.
 
-**Open Anyway** tells your Mac that you trust this copy. Do that only for a copy from [this repo's releases](https://github.com/nikkkhilshinde/NotchIsland/releases), which GitHub builds from the code you see here. You need to do it again after each update. To avoid it, build the app yourself as described below.
+**Open Anyway** tells your Mac that you trust this copy. Do that only for a copy from [this repo's releases](https://github.com/nikkkhilshinde/NotchIsland/releases), which GitHub builds from the code you see here. You need to do it only once, as updates from inside the app don't ask again. To avoid it completely, build the app yourself as described below.
 
 On a Mac without a notch, it shows as a black pill at the top of the screen.
 
@@ -71,6 +73,8 @@ macOS asks for these only when they are needed:
 
 - **Camera:** for the mirror
 - **Automation:** to control your music player, to find a cover that macOS doesn't provide, or to check your browser tabs for the one that is playing
+
+NotchIsland asks GitHub once a day whether a new version is out. It sends nothing about you or what you play.
 
 For YouTube, a missing cover is downloaded from YouTube's image server. For Spotify, it comes from the address Spotify gives.
 
