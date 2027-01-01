@@ -24,37 +24,29 @@ Hover over the notch to open it. Move away and it shrinks back.
 
 ## Install
 
-You need macOS 14 or later and Apple's command line tools (`xcode-select --install`).
+**[Download NotchIsland](https://github.com/nikkkhilshinde/NotchIsland/releases/latest/download/NotchIsland.zip)** (macOS 14 or later, Apple silicon or Intel)
 
-```bash
-bash build.sh
-```
+1. Unzip it and drag `NotchIsland.app` to your Applications folder.
+2. Open it. macOS will block it the first time, because it isn't signed with a paid Apple developer account.
+3. Go to System Settings > Privacy & Security, scroll down and click **Open Anyway**.
 
-This builds the app on your Mac, installs it in `~/Applications` and opens it. To quit or open it at login, use the gear icon in the island.
+You need to do step 3 once for each version you download. To quit or open it at login, use the gear icon in the island.
 
 On a Mac without a notch, it shows as a black pill at the top of the screen.
 
-### Do I need Xcode?
+### Build it yourself
 
-No. You need only Apple's free Command Line Tools, which are much smaller than Xcode. NotchIsland comes as source code, and the tools include the Swift compiler that turns it into an app on your Mac.
+This avoids the warning, because the app is made on your own Mac.
 
-- **Size:** roughly 700 MB to download and 1 GB or more on disk. It varies by version.
-- **Time:** about 2 minutes to download at 50 Mbps, plus a few minutes to install
-- **Check if you already have them:** `xcode-select -p` prints a folder if you do
+```bash
+git clone https://github.com/nikkkhilshinde/NotchIsland.git
+cd NotchIsland
+bash build.sh
+```
 
-### If you don't want to keep the tools
+It installs the app in `~/Applications` and opens it.
 
-The app doesn't need them once it is built. You have two options:
-
-1. **Build, then remove them.** Skip this if you use Git, Homebrew or other developer tools, because they often need them too.
-
-   ```bash
-   sudo rm -rf /Library/Developer/CommandLineTools
-   ```
-
-   You will need to install them again to build a newer version.
-
-2. **Build on another Mac.** Use one with the same type of chip (Apple silicon or Intel), then copy `NotchIsland.app` from its `~/Applications` folder to yours. The app isn't signed with an Apple developer account, so macOS may block it the first time. If it does, go to System Settings > Privacy & Security and click Open Anyway.
+You don't need Xcode for this, only Apple's free Command Line Tools (`xcode-select --install`), which include the Swift compiler. They are roughly 700 MB to download and take 1 GB or more on disk, depending on the version. The download version needs neither.
 
 To only see what it looks like, [try the web version](https://nikkkhilshinde.github.io).
 
