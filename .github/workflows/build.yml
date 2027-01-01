@@ -38,6 +38,33 @@ jobs:
           check/NotchIsland.app/Contents/MacOS/NotchIsland & pid=$!
           sleep 5
           kill -0 "$pid" && echo "Starts and keeps running" && kill "$pid"
+      - name: Test moving from Downloads to Applications
+        run: |
+          mkdir -p ~/Downloads && rm -rf ~/Downloads/NotchIsland.app && cp -R check/NotchIsland.app ~/Downloads/
+          open ~/Downloads/NotchIsland.app --args --move-now
+          for i in $(seq 30); do sleep 1; pgrep -f '^/Applications/NotchIsland.app' && break; done
+          pgrep -f '^/Applications/NotchIsland.app' >/dev/null && echo "Moved and reopened"
+          [ "$(pgrep -x NotchIsland | wc -l)" -eq 1 ]
+          pkill -x NotchIsland
+      # Uses the live release, so a GitHub hiccup shouldn't block a new version.
+      - name: Test updating to the latest release
+        continue-on-error: true
+        run: |
+          mv NotchIsland.zip keep.zip
+          TEST_VERSION=0.1 bash build.sh --zip && ditto -x -k NotchIsland.zip old && mv keep.zip NotchIsland.zip
+          rm -rf /Applications/NotchIsland.app && cp -R old/NotchIsland.app /Applications/
+          open /Applications/NotchIsland.app --args --update-now
+          V=0.1
+          for i in $(seq 45); do
+            sleep 1
+            V="$(defaults read /Applications/NotchIsland.app/Contents/Info CFBundleShortVersionString || true)"
+            [ "$V" != "0.1" ] && break
+          done
+          sleep 4
+          echo "Updated from 0.1 to $V"
+          [ "$V" != "0.1" ] && pgrep -f '^/Applications/NotchIsland.app' && echo "Reopened after the update"
+          ls -A /Applications | grep -c NotchIsland
+          pkill -x NotchIsland || true
       - uses: actions/upload-artifact@v4
         with:
           name: NotchIsland

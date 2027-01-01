@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="3.5"
+VERSION="3.6"
+if [ -n "${TEST_VERSION:-}" ]; then VERSION=$TEST_VERSION; fi   # only for testing updates
 MODE="${1:-}"
 
 if [ -n "$MODE" ] && [ "$MODE" != "--zip" ]; then
@@ -60,7 +61,9 @@ if [ "$MODE" = "--zip" ]; then
 fi
 
 DEST="$HOME/Applications/NotchIsland.app"
-mkdir -p "$HOME/Applications"
+# Replace a downloaded copy rather than leave two.
+if [ -w /Applications/NotchIsland.app ]; then DEST="/Applications/NotchIsland.app"; fi
+mkdir -p "$(dirname "$DEST")"
 pkill -x NotchIsland || true
 rm -rf "$DEST"
 cp -R "$APP" "$DEST"

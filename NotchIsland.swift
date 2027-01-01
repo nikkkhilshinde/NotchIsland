@@ -4,6 +4,7 @@ import AVFoundation
 import ColorSync
 import CoreAudio
 import CoreMediaIO
+import CryptoKit
 import ServiceManagement
 
 // MARK: - Now Playing
@@ -312,6 +313,138 @@ enum Cameras {
     }
 }
 
+// MARK: - Installing and updating
+
+struct Update: Equatable {
+    var version: String
+    var zip: URL
+    var sha256: String
+}
+
+enum Installer {
+    static let bundleID = "local.notchisland"
+    static let releasesPage = "https://github.com/nikkkhilshinde/NotchIsland/releases/latest"
+    private static let api = "https://api.github.com/repos/nikkkhilshinde/NotchIsland/releases/latest"
+
+    struct Problem: LocalizedError {
+        let errorDescription: String?
+        init(_ text: String) { errorDescription = text }
+    }
+
+    /// macOS runs a freshly downloaded app from a temporary copy until it is moved.
+    static var isMisplaced: Bool {
+        let path = Bundle.main.bundlePath
+        return path.contains("/AppTranslocation/") || path.hasPrefix(NSHomeDirectory() + "/Downloads/")
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        a.compare(b, options: .numeric) == .orderedDescending
+    }
+
+    static func latest() async throws -> Update {
+        var request = URLRequest(url: URL(string: api)!)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = json["tag_name"] as? String,
+              let asset = (json["assets"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "NotchIsland.zip" }),
+              let link = asset["browser_download_url"] as? String,
+              let zip = URL(string: link), zip.scheme == "https", zip.host == "github.com",
+              let digest = asset["digest"] as? String, digest.hasPrefix("sha256:")
+        else { throw Problem("GitHub didn't return a usable release.") }
+        return Update(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag,
+                      zip: zip, sha256: String(digest.dropFirst(7)))
+    }
+
+    /// Downloads and unpacks an update, and refuses it unless it is exactly what GitHub listed.
+    static func download(_ update: Update) async throws -> URL {
+        let (data, response) = try await URLSession.shared.data(from: update.zip)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Problem("The download failed.") }
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard hash == update.sha256 else { throw Problem("The download was damaged.") }
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("NotchIsland-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let zip = folder.appendingPathComponent("NotchIsland.zip")
+        try data.write(to: zip)
+        try run("/usr/bin/ditto", ["-x", "-k", zip.path, folder.path])
+        let app = folder.appendingPathComponent("NotchIsland.app")
+        let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard info?["CFBundleIdentifier"] as? String == bundleID,
+              info?["CFBundleShortVersionString"] as? String == update.version
+        else { throw Problem("The download isn't the expected app.") }
+        return app
+    }
+
+    /// Puts a copy of `source` at `destination`. The old app goes back if anything fails.
+    static func replace(_ destination: URL, with source: URL) throws {
+        let files = FileManager.default
+        let folder = destination.deletingLastPathComponent()
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fresh = folder.appendingPathComponent(".NotchIsland-new-\(UUID().uuidString).app")
+        let old = folder.appendingPathComponent(".NotchIsland-old-\(UUID().uuidString).app")
+        defer { try? files.removeItem(at: fresh) }
+        try files.copyItem(at: source, to: fresh)
+        // The user has already allowed this app, or asked it to update, so don't ask again.
+        try? run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", fresh.path])
+        try run("/usr/bin/codesign", ["--verify", "--strict", fresh.path])
+
+        let replacing = files.fileExists(atPath: destination.path)
+        if replacing { try files.moveItem(at: destination, to: old) }
+        do {
+            try files.moveItem(at: fresh, to: destination)
+        } catch {
+            if replacing { try? files.moveItem(at: old, to: destination) }
+            throw error
+        }
+        try? files.removeItem(at: old)
+    }
+
+    /// Moves this copy to Applications, and any other copy to the Trash so only one is left.
+    static func moveToApplications() throws -> URL {
+        let files = FileManager.default
+        let shared = URL(fileURLWithPath: "/Applications/NotchIsland.app")
+        let personal = URL(fileURLWithPath: NSHomeDirectory() + "/Applications/NotchIsland.app")
+        let target = files.isWritableFile(atPath: "/Applications") ? shared : personal
+        try replace(target, with: Bundle.main.bundleURL)
+        for copy in [shared, personal] where copy != target && files.fileExists(atPath: copy.path) {
+            try? files.trashItem(at: copy, resultingItemURL: nil)
+        }
+        return target
+    }
+
+    /// Opens the app at `url` as soon as this one has quit.
+    @MainActor static func relaunch(_ url: URL) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"",
+                       "sh", String(ProcessInfo.processInfo.processIdentifier), url.path]
+        do { try p.run() } catch { return }
+        NSApp.terminate(nil)
+    }
+
+    /// Two copies would draw two islands, so the newest one to open wins.
+    @MainActor static func quitOtherCopies() {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        where app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            app.terminate()
+        }
+    }
+
+    private static func run(_ tool: String, _ arguments: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = arguments
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw Problem("The new copy couldn't be checked.") }
+    }
+}
+
 // MARK: - Camera mirror
 
 final class MirrorCamera: @unchecked Sendable {
@@ -364,31 +497,38 @@ enum Phase {
 
 /// What the island says when it opens by itself, so people can see that it is running.
 struct Welcome: Equatable {
-    var title: String
-    var detail: String
-    var misplaced: Bool     // opened from Downloads rather than Applications
-
+    enum Action { case none, login, move, update, download }
     enum Reason { case installed, updated, alreadyRunning }
 
+    var title: String
+    var detail: String
+    var action: Action
+
+    init(_ title: String, _ detail: String, action: Action = .none) {
+        self.title = title
+        self.detail = detail
+        self.action = action
+    }
+
     init(_ reason: Reason, hasNotch: Bool) {
-        let path = Bundle.main.bundlePath
-        // macOS runs a freshly downloaded app from a temporary copy until it is moved.
-        misplaced = path.contains("/AppTranslocation/") || path.hasPrefix(NSHomeDirectory() + "/Downloads/")
+        let title: String
         switch reason {
         case .installed: title = "NotchIsland is ready"
         case .updated: title = "NotchIsland is now version \(Welcome.version)"
         case .alreadyRunning: title = "NotchIsland is running"
         }
-        if misplaced {
-            detail = "It works, but it's still in Downloads. To keep it, quit, drag it to your Applications folder and open it again."
+        if Installer.isMisplaced {
+            self.init(title, "One last step: it's still in your Downloads folder. Move it to Applications to keep it.",
+                      action: .move)
         } else {
             let place = hasNotch ? "It lives in your notch." : "It lives up here."
-            detail = "\(place) Move your pointer here any time for your music, a focus timer and a mirror."
+            self.init(title, "\(place) Move your pointer here any time for your music, a focus timer and a mirror.",
+                      action: .login)
         }
     }
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 }
 
@@ -410,6 +550,8 @@ final class Model: ObservableObject {
 
     @Published var expanded = false
     @Published var welcome: Welcome?
+    @Published var update: Update?
+    @Published var installing = false
     @Published var notch = CGSize(width: 190, height: 32)
     @Published var track: Track? {
         didSet {
@@ -635,6 +777,64 @@ final class Model: ObservableObject {
             Task { @MainActor in
                 guard Model.shared.mirror == .starting else { return }
                 Model.shared.mirror = running ? .on : .failed
+            }
+        }
+    }
+
+    // MARK: Updates
+
+    /// Looks at launch and once a day. `asked` is true when the user chose Check for updates.
+    func checkForUpdate(asked: Bool = false, thenInstall: Bool = false) {
+        Task { @MainActor in
+            do {
+                let found = try await Installer.latest()
+                guard Installer.isNewer(found.version, than: Welcome.version) else {
+                    update = nil
+                    if asked { Main.delegate.show(Welcome("You're up to date", "Version \(Welcome.version) is the newest one.")) }
+                    return
+                }
+                update = found
+                if thenInstall {
+                    installUpdate()
+                } else if asked || UserDefaults.standard.string(forKey: "announcedVersion") != found.version {
+                    // Mention each new version only once. After that the arrow in the island is enough.
+                    UserDefaults.standard.set(found.version, forKey: "announcedVersion")
+                    Main.delegate.show(Welcome("NotchIsland \(found.version) is out",
+                                               "It takes a few seconds. The island closes and comes back by itself.",
+                                               action: .update))
+                }
+            } catch {
+                if asked { Main.delegate.show(Welcome("Couldn't check for updates", error.localizedDescription)) }
+            }
+        }
+    }
+
+    func installUpdate() {
+        guard let wanted = update, !installing else { return }
+        install {
+            let app = try await Installer.download(wanted)
+            // Update in place, wherever the app lives, unless it still runs from Downloads.
+            let here = Bundle.main.bundleURL
+            let target = Installer.isMisplaced ? try Installer.moveToApplications() : here
+            try Installer.replace(target, with: app)
+            return target
+        }
+    }
+
+    func moveToApplications() {
+        guard !installing else { return }
+        install { try Installer.moveToApplications() }
+    }
+
+    private func install(_ work: @escaping @Sendable () async throws -> URL) {
+        installing = true
+        Task { @MainActor in
+            do {
+                let url = try await Task.detached(operation: work).value
+                Installer.relaunch(url)
+            } catch {
+                installing = false
+                Main.delegate.show(Welcome("That didn't work", error.localizedDescription, action: .download))
             }
         }
     }
@@ -990,7 +1190,10 @@ struct WelcomeView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Image(systemName: welcome.action == .download ? "exclamationmark.circle.fill"
+                      : welcome.action == .update ? "arrow.down.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(welcome.action == .download ? Color.orange
+                                     : welcome.action == .update ? Color.blue : Color.green)
                 Text(welcome.title).font(.system(size: 15, weight: .semibold))
             }
             Text(welcome.detail)
@@ -998,15 +1201,27 @@ struct WelcomeView: View {
                 .foregroundStyle(.white.opacity(0.75))
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                if welcome.misplaced {
-                    pill("Quit") { NSApp.terminate(nil) }
-                } else if SMAppService.mainApp.status != .enabled {
-                    pill("Open at login") {
-                        try? SMAppService.mainApp.register()
+                switch welcome.action {
+                case .none:
+                    EmptyView()
+                case .login:
+                    if SMAppService.mainApp.status != .enabled {
+                        pill("Open at login") {
+                            try? SMAppService.mainApp.register()
+                            Main.delegate.endWelcome()
+                        }
+                    }
+                case .move:
+                    pill(model.installing ? "Moving..." : "Move to Applications") { model.moveToApplications() }
+                case .update:
+                    pill(model.installing ? "Updating..." : "Update now") { model.installUpdate() }
+                case .download:
+                    pill("Open download page") {
+                        NSWorkspace.shared.open(URL(string: Installer.releasesPage)!)
                         Main.delegate.endWelcome()
                     }
                 }
-                pill("Got it") { Main.delegate.endWelcome() }
+                pill(welcome.action == .update || welcome.action == .move ? "Later" : "Got it") { Main.delegate.endWelcome() }
             }
         }
         .padding(.top, model.notch.height)
@@ -1077,12 +1292,27 @@ struct ExpandedView: View {
                 Text("\(model.streak)")
             }
             .help("\(model.streak)-day streak, \(model.focusToday) focus sessions today")
+            if model.installing {
+                ProgressView().controlSize(.mini)
+            } else if let update = model.update {
+                Button { model.installUpdate() } label: {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
+                }
+                .buttonStyle(.plain)
+                .help("Update to \(update.version)")
+                .accessibilityLabel("Update to \(update.version)")
+            }
             Menu {
                 Text("\(model.streak)-day streak, \(model.focusToday) today")
                 Divider()
                 Toggle("Pause music on breaks", isOn: $model.pauseMusicOnBreaks)
                 Button(SMAppService.mainApp.status == .enabled
                        ? "Don't open at login" : "Open at login") { toggleLogin() }
+                if let update = model.update {
+                    Button("Update to \(update.version)") { model.installUpdate() }
+                } else {
+                    Button("Check for updates") { model.checkForUpdate(asked: true) }
+                }
                 Button("Quit NotchIsland") { NSApp.terminate(nil) }
             } label: {
                 Image(systemName: "gearshape.fill")
@@ -1325,9 +1555,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mouseMonitor: Any?
     private var leaveTimer: Timer?
     private var welcomeTimer: Timer?
+    private var updateTimer: Timer?
     private var dismissed = false   // closed by a click; stays closed until the pointer leaves
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Installer.quitOtherCopies()
         panel = IslandPanel(contentRect: .zero,
                             styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -1380,6 +1612,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.set(Welcome.version, forKey: "welcomedVersion")
             welcome(last == nil ? .installed : .updated)
         }
+
+        // The build on GitHub uses these two options to test moving and updating.
+        if CommandLine.arguments.contains("--move-now") {
+            Model.shared.moveToApplications()
+            return
+        }
+        let updateNow = CommandLine.arguments.contains("--update-now")
+        // A new copy has enough to say already, so leave updates for the daily check.
+        if updateNow || last == Welcome.version { Model.shared.checkForUpdate(thenInstall: updateNow) }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { _ in
+            Task { @MainActor in Model.shared.checkForUpdate() }
+        }
     }
 
     /// Opening the app again while it runs would otherwise look as if nothing happened.
@@ -1389,8 +1633,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func welcome(_ reason: Welcome.Reason) {
+        show(Welcome(reason, hasNotch: (islandScreen?.safeAreaInsets.top ?? 0) > 0))
+    }
+
+    func show(_ message: Welcome) {
         Model.shared.closeMirror()
-        Model.shared.welcome = Welcome(reason, hasNotch: (islandScreen?.safeAreaInsets.top ?? 0) > 0)
+        Model.shared.welcome = message
         presentWelcome()
     }
 
@@ -1403,7 +1651,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.ignoresMouseEvents = false
         welcomeTimer?.invalidate()
         welcomeTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { _ in
-            Task { @MainActor in Main.delegate.endWelcome() }
+            Task { @MainActor in
+                // Don't close on someone who is waiting for the move or update to finish.
+                if !Model.shared.installing { Main.delegate.endWelcome() }
+            }
         }
     }
 
