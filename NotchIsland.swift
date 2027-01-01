@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import AVFoundation
+import ColorSync
 import CoreAudio
 import CoreMediaIO
 import ServiceManagement
@@ -1051,6 +1052,38 @@ struct IconButton: View {
 
 // MARK: - Window
 
+/// Asks macOS which kind of space a screen is showing. There is no public call for this.
+/// If Apple ever removes it, the island just stays visible in full screen.
+enum Spaces {
+    private typealias Connection = @convention(c) () -> Int32
+    private typealias CopySpaces = @convention(c) (Int32) -> Unmanaged<CFArray>?
+
+    private static let calls: (connection: Connection, copySpaces: CopySpaces)? = {
+        let path = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        guard let lib = dlopen(path, RTLD_LAZY),
+              let connection = dlsym(lib, "SLSMainConnectionID"),
+              let copySpaces = dlsym(lib, "SLSCopyManagedDisplaySpaces") else { return nil }
+        return (unsafeBitCast(connection, to: Connection.self),
+                unsafeBitCast(copySpaces, to: CopySpaces.self))
+    }()
+
+    static func isFullScreen(on screen: NSScreen) -> Bool {
+        guard let calls,
+              let displays = calls.copySpaces(calls.connection())?.takeRetainedValue() as? [[String: Any]]
+        else { return false }
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        var uuid = ""
+        if let id = screen.deviceDescription[key] as? CGDirectDisplayID,
+           let value = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() {
+            uuid = CFUUIDCreateString(nil, value) as String
+        }
+        // With "Displays have separate Spaces" off, there is one shared entry called "Main".
+        let display = displays.first { $0["Display Identifier"] as? String == uuid } ?? displays.first
+        let space = display?["Current Space"] as? [String: Any]
+        return space?["type"] as? Int == 4   // 0 is a normal desktop, 4 is full screen or Split View
+    }
+}
+
 final class IslandPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -1079,7 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
         let host = IslandHostingView(rootView: IslandView(model: Model.shared))
         host.sizingOptions = []
@@ -1087,12 +1120,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.contentView = host
 
         place()
-        panel.orderFrontRegardless()
+        updateVisibility()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { _ in
-            Task { @MainActor in Main.delegate.place() }
+            Task { @MainActor in
+                Main.delegate.place()
+                Main.delegate.updateVisibility()
+            }
+        }
+        // Entering, leaving and swiping to or from a full-screen app all change the active space.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in
+                Main.delegate.updateVisibility()
+                try? await Task.sleep(nanoseconds: 600_000_000)   // again once the animation is over
+                Main.delegate.updateVisibility()
+            }
         }
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { _ in
             Task { @MainActor in Main.delegate.checkMouse() }
@@ -1102,10 +1148,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Model.shared.watchMicAndCamera()
     }
 
+    /// The screen with a notch, or the main one if none has.
+    private var islandScreen: NSScreen? {
+        NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.screens.first
+    }
+
+    /// Hides the island while its screen shows a full-screen app. Music and timers carry on.
+    func updateVisibility() {
+        guard let screen = islandScreen else { return }
+        if Spaces.isFullScreen(on: screen) {
+            guard panel.isVisible else { return }
+            collapse()
+            panel.orderOut(nil)
+        } else if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func collapse() {
+        leaveTimer?.invalidate()
+        leaveTimer = nil
+        Model.shared.expanded = false
+        Model.shared.scrub = nil
+        Model.shared.closeMirror()       // never leave the camera on unseen
+        panel.ignoresMouseEvents = true  // clicks pass through while collapsed
+    }
+
     /// Puts the panel over the notch, or at the top centre of a screen without one.
     func place() {
-        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 })
-                ?? NSScreen.screens.first else { return }
+        guard let screen = islandScreen else { return }
         if screen.safeAreaInsets.top > 0,
            let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
             Model.shared.notch = CGSize(width: screen.frame.width - left.width - right.width,
@@ -1122,6 +1193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func checkMouse() {
+        guard panel.isVisible else { return }
         let size = Model.shared.size
         // The extra margin counts the very top row of pixels as inside.
         let island = NSRect(x: panel.frame.midX - size.width / 2,
@@ -1132,18 +1204,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Stay open while the button is held, so dragging the progress bar can't close the island.
         if !inside, NSEvent.pressedMouseButtons != 0 { return }
 
-        Model.shared.now = Date()            // keeps the streak right after midnight
-        Model.shared.expanded = inside
-        Model.shared.scrub = nil
-        if !inside { Model.shared.closeMirror() }   // never leave the camera on unseen
-        panel.ignoresMouseEvents = !inside   // clicks pass through while collapsed
+        guard inside else {
+            collapse()
+            return
+        }
+        Model.shared.now = Date()        // keeps the streak right after midnight
+        Model.shared.expanded = true
+        panel.ignoresMouseEvents = false
+        // Global events stop while the pointer is over our own panel, so poll until it leaves.
         leaveTimer?.invalidate()
-        leaveTimer = nil
-        if inside {
-            // Global events stop while the pointer is over our own panel, so poll until it leaves.
-            leaveTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-                Task { @MainActor in Main.delegate.checkMouse() }
-            }
+        leaveTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+            Task { @MainActor in Main.delegate.checkMouse() }
         }
     }
 }

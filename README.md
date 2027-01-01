@@ -19,6 +19,7 @@ Hover over the notch to open it. Move away and it shrinks back.
 - **Pomodoro:** 25-minute focus sessions, automatic breaks and a daily streak. It can pause your music during breaks.
 - **Mic and camera dots:** orange when an app uses the mic, green for the camera
 - **Camera mirror:** a quick look at yourself before a call. Nothing is recorded.
+- **Hides in full screen:** it gets out of the way of full-screen videos and apps
 
 ## Install
 
@@ -43,7 +44,8 @@ For YouTube, a missing cover is downloaded from YouTube's image server. For Spot
 
 ## Limitations
 
-- It reads Now Playing through a private Apple framework, so a macOS update could break it.
+- It reads Now Playing and detects full screen through private Apple frameworks, so a macOS update could break either one.
+- It hides only for macOS full screen. Games that fill the screen their own way may not trigger it.
 
 ## Customise
 
